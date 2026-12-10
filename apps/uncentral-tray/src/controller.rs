@@ -162,7 +162,8 @@ async fn spawn_isolated_seeder(paths: &AppPaths) -> Result<ManagedSeeder> {
             .context("timed out waiting for uncentral-seeder handshake")??;
         let auth_cmd: SeederCommand = read_frame(&mut stream).await?;
         verify_auth_command(&auth_cmd, &token)?;
-        let _ack: SeederEvent = read_frame(&mut stream).await?;
+        let ack: SeederEvent = read_frame(&mut stream).await?;
+        debug!(?ack, "isolated seeder authenticated over loopback IPC");
 
         Ok(ManagedSeeder {
             child,
