@@ -3,6 +3,8 @@ export interface CatalogModel {
   name: string;
   repoId?: string;
   revision?: string;
+  subset?: string;
+  isDataset?: boolean;
   license: string;
   autoSeedEligible: boolean;
   verified: boolean;
@@ -128,14 +130,26 @@ export function parseNip94Event(ev: RawNostrEvent): CatalogModel | null {
   const license = getTag(ev.tags, "license") ?? "Unspecified";
   const webSeedUrl = parseSafeWebSeedUrl(getTag(ev.tags, "url"));
 
+  const verifiedTag = getTag(ev.tags, "verified");
+  const isDataset =
+    getTag(ev.tags, "asset") === "dataset" ||
+    ev.tags.some(
+      (t) =>
+        Array.isArray(t) &&
+        t[0] === "t" &&
+        (t[1] === "openweights-dataset" || t[1] === "uncentral-dataset"),
+    );
+
   return {
     id: ev.id,
     name: getTag(ev.tags, "name") ?? getTag(ev.tags, "repo") ?? "Open-Weight Model",
     repoId: getTag(ev.tags, "repo"),
     revision: getTag(ev.tags, "rev"),
+    subset: getTag(ev.tags, "subset"),
+    isDataset,
     license,
     autoSeedEligible: isPermissiveLicense(license),
-    verified: getTag(ev.tags, "verified") === "hf-sha256",
+    verified: verifiedTag === "hf-sha256" || verifiedTag === "openface-witness",
     sizeBytes,
     magnetUri,
     webSeedUrl,
@@ -177,7 +191,16 @@ export function subscribeCatalog(
           JSON.stringify([
             "REQ",
             "uncentral-web",
-            { kinds: [1063], "#t": ["uncentral-model"], limit: 100 },
+            {
+              kinds: [1063],
+              "#t": [
+                "openweights-model",
+                "openweights-dataset",
+                "uncentral-model",
+                "uncentral-dataset",
+              ],
+              limit: 100,
+            },
           ])
         );
       };

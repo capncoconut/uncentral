@@ -24,7 +24,7 @@ use thiserror::Error;
 #[cfg(feature = "os-keyring")]
 use tracing::warn;
 use uncentral_adaptive::{PowerSource, SystemSnapshot, ThermalPressure};
-#[cfg(feature = "os-keyring")]
+#[cfg(any(feature = "os-keyring", target_os = "macos"))]
 use uncentral_core::BUNDLE_ID;
 use uncentral_core::{AppConfig, NetworkMode};
 use uncentral_crypto::MasterKey;
@@ -250,8 +250,17 @@ impl KeyVault for FileFallbackKeyVault {
 pub fn load_or_create_master_key_with_fallback(
     paths: &AppPaths,
 ) -> Result<MasterKey, PlatformError> {
+    // When state directories are explicitly relocated (containers, multi-instance, or tests),
+    // scope the wrapping key to that isolated `data_dir` instead of the global OS Keychain entry.
+    let isolated_override = std::env::var_os("UNCENTRAL_HOME")
+        .as_ref()
+        .is_some_and(|v| !v.is_empty())
+        || std::env::var_os("UNCENTRAL_DATA_DIR")
+            .as_ref()
+            .is_some_and(|v| !v.is_empty());
+
     #[cfg(feature = "os-keyring")]
-    {
+    if !isolated_override {
         let os_vault = OsKeyVault::default();
         match os_vault.load_or_create_master_key() {
             Ok(k) => return Ok(k),
@@ -260,6 +269,7 @@ pub fn load_or_create_master_key_with_fallback(
             }
         }
     }
+    let _ = isolated_override;
     FileFallbackKeyVault::new(&paths.data_dir).load_or_create_master_key()
 }
 

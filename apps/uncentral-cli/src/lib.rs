@@ -22,6 +22,7 @@ use uncentral_agent::planner::{
 use uncentral_agent::publish::{PublishOptions, publish_local_asset};
 use uncentral_agent::{AGENT_ONBOARDING_PROMPT, CARDS_COMPACT, redact_home_path};
 use uncentral_core::{SeedingStrength, format_bytes_human};
+use uncentral_discovery::openface::{fetch_openface_endangered, lookup_openface_listing};
 use uncentral_discovery::pirateface::lookup_pirateface_listing;
 use uncentral_discovery::{
     GitHubDevicePollResult, build_leaderboard_nip78_event, fetch_github_login,
@@ -237,6 +238,21 @@ enum Commands {
     Pirateface {
         /// Hugging Face repository ID (e.g. `scarletdeath/VWSD-RNGoddess-0.2B`).
         repo_id: String,
+    },
+    /// Query OpenFace (`openface.co`, read-only, pinned Ed25519 witness verification) for models,
+    /// datasets, or endangered Tier-0 swarms.
+    Openface {
+        /// Hugging Face repository ID (e.g. `Qwen/Qwen3-0.6B-FP8`). Omit with `--endangered`.
+        repo_id: Option<String>,
+        /// Query OpenFace's dataset namespace (`/api/v1/repos/dataset/...`).
+        #[arg(long)]
+        dataset: bool,
+        /// Optional multi-TB dataset subset/partition label (e.g. `eng_Latn`).
+        #[arg(long)]
+        subset: Option<String>,
+        /// List endangered Tier-0 verified repositories needing seeders.
+        #[arg(long)]
+        endangered: bool,
     },
     /// Download a verified model or pure-data dataset directly into the real Hugging Face cache.
     Download {
@@ -541,7 +557,9 @@ async fn run_async_command(cli: Cli) -> Result<()> {
                         .get("scan")
                         .and_then(|s| s["models"].as_array())
                         .map_or(0, Vec::len);
-                    println!("Daemon stopped; completed one-shot local scan ({count} model(s) found).");
+                    println!(
+                        "Daemon stopped; completed one-shot local scan ({count} model(s) found)."
+                    );
                 }
             }
         }
@@ -739,6 +757,72 @@ async fn run_async_command(cli: Cli) -> Result<()> {
                 println!("Not listed on pirateface.co: {repo_id}");
             }
         }
+        Commands::Openface {
+            repo_id,
+            dataset,
+            subset,
+            endangered,
+        } => {
+            let config = store.load_config()?;
+            if endangered {
+                let items = fetch_openface_endangered(&config.network_mode).await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&items)?);
+                } else {
+                    println!("OpenFace endangered Tier-0 repos ({}):", items.len());
+                    for item in items {
+                        let pinned = item.manifest.verified_pinned_witness_count();
+                        println!(
+                            "  {} [{}] — {} · {} seeders · {} pinned witness(es)",
+                            item.manifest.repo_id,
+                            item.manifest.repo_type,
+                            format_bytes_human(
+                                u64::try_from(item.manifest.total_size_bytes).unwrap_or(0)
+                            ),
+                            item.seeder_count,
+                            pinned
+                        );
+                    }
+                }
+            } else {
+                let repo = repo_id
+                    .as_deref()
+                    .context("provide a <repo_id> or pass --endangered")?;
+                let listing =
+                    lookup_openface_listing(repo, dataset, subset.as_deref(), &config.network_mode)
+                        .await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&listing)?);
+                } else if let Some(of) = listing {
+                    let pinned = of.manifest.verified_pinned_witness_count();
+                    println!(
+                        "OpenFace listing: {} ({})",
+                        of.manifest.repo_id, of.manifest.repo_type
+                    );
+                    println!("  Revision:  {}", of.manifest.revision);
+                    println!(
+                        "  Witnesses: {pinned} pinned Ed25519 verified (reported {})",
+                        of.verified_witnesses
+                    );
+                    println!(
+                        "  Swarm:     {} seeders ({})",
+                        of.seeder_count,
+                        of.health.as_deref().unwrap_or("unknown")
+                    );
+                    if let Some(ih) = of.manifest.hybrid_infohash() {
+                        println!("  InfoHash:  {}", ih.canonical_id());
+                    }
+                    println!("  Magnet:    {}", of.manifest.magnet_uri);
+                    println!(
+                        "  WebSeeds:  {} safe HTTPS endpoint(s)",
+                        of.manifest.safe_web_seeds().len()
+                    );
+                    println!("  Files:     {} verified entries", of.manifest.files.len());
+                } else {
+                    println!("Not listed on openface.co: {repo}");
+                }
+            }
+        }
         Commands::Download {
             repo_id,
             rev,
@@ -873,7 +957,10 @@ async fn run_async_command(cli: Cli) -> Result<()> {
             if cli.json {
                 let mut val = serde_json::to_value(&receipt)?;
                 if let Some(obj) = val.as_object_mut() {
-                    obj.insert(String::from("daemon_live_applied"), serde_json::json!(live_applied));
+                    obj.insert(
+                        String::from("daemon_live_applied"),
+                        serde_json::json!(live_applied),
+                    );
                 }
                 println!("{}", serde_json::to_string_pretty(&val)?);
             } else {

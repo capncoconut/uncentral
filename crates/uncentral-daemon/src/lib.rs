@@ -569,9 +569,7 @@ pub async fn run_control_plane(
     let mut points: LocalPointsState = store
         .get_encrypted_json("local_points_state")?
         .unwrap_or_default();
-    let mut signed_proofs_count = store
-        .load_all_signed_proofs()
-        .map_or(0, |v| v.len() as u64);
+    let mut signed_proofs_count = store.load_all_signed_proofs().map_or(0, |v| v.len() as u64);
 
     // Optional embedded local HF_ENDPOINT mirror inside the daemon
     let mut mirror_endpoint: Option<String> = None;
@@ -850,6 +848,14 @@ pub async fn run_control_plane(
                                     spawn_isolated_seeder(&paths, &config.network_mode, &options)
                                         .await
                                         .ok();
+                                if seeder.is_some() {
+                                    reseed_enabled_models(
+                                        &models,
+                                        &paths.db_path,
+                                        &master_key,
+                                        &index_tx,
+                                    );
+                                }
                             }
                         }
                         let _ = store.save_config(&config);
@@ -876,6 +882,14 @@ pub async fn run_control_plane(
                                     spawn_isolated_seeder(&paths, &config.network_mode, &options)
                                         .await
                                         .ok();
+                                if seeder.is_some() {
+                                    reseed_enabled_models(
+                                        &models,
+                                        &paths.db_path,
+                                        &master_key,
+                                        &index_tx,
+                                    );
+                                }
                             }
                         }
                         let _ = store.save_config(&config);
@@ -1146,6 +1160,7 @@ pub async fn run_control_plane(
                             beacon.shutdown();
                         }
                         let _ = std::fs::remove_dir_all(&paths.staging_dir);
+                        let _ = std::fs::remove_file(paths.cache_dir.join("daemon.log"));
                         let _ = store.wipe_transient_state();
                         let should_rotate =
                             rotate_identity.unwrap_or(config.rotate_identity_on_panic);
@@ -1385,7 +1400,8 @@ async fn spawn_control_ipc_server(
             loop {
                 match listener.accept().await {
                     Ok((mut stream, _)) => {
-                        if let Err(err) = uncentral_ipc::unix_transport::verify_peer_same_uid(&stream)
+                        if let Err(err) =
+                            uncentral_ipc::unix_transport::verify_peer_same_uid(&stream)
                         {
                             warn!(error = %err, "rejected daemon IPC client with mismatched UID");
                             continue;
@@ -1644,6 +1660,24 @@ async fn remove_seed_from_seeder(model_id: &str, seeder: &mut Option<ManagedSeed
                 model_id: model_id.to_owned(),
             })
             .await;
+    }
+}
+
+fn reseed_enabled_models(
+    models: &[DetectedModel],
+    db_path: &std::path::Path,
+    master_key: &uncentral_crypto::MasterKey,
+    tx: &mpsc::Sender<IndexUpdate>,
+) {
+    for m in models {
+        if m.seeding_enabled && !m.verification.is_corrupted() {
+            spawn_single_model_index(
+                m.clone(),
+                db_path.to_path_buf(),
+                master_key.clone(),
+                tx.clone(),
+            );
+        }
     }
 }
 
@@ -1964,6 +1998,16 @@ mod tests {
 
     #[tokio::test]
     async fn headless_daemon_ipc_lifecycle_roundtrip() {
+        struct EnvReset;
+        impl Drop for EnvReset {
+            fn drop(&mut self) {
+                // SAFETY: restore env override even if test panics.
+                unsafe {
+                    std::env::remove_var("UNCENTRAL_HOME");
+                }
+            }
+        }
+
         let tmp = tempfile::tempdir().unwrap();
         let data_dir = tmp.path().join("data");
         let cache_dir = tmp.path().join("cache");
@@ -1985,6 +2029,7 @@ mod tests {
         unsafe {
             std::env::set_var("UNCENTRAL_HOME", tmp.path());
         }
+        let _env_guard = EnvReset;
 
         let opts = DaemonOptions {
             disable_seeder: true,
@@ -2013,13 +2058,17 @@ mod tests {
             panic!("expected Snapshot, got {resp:?}");
         };
         assert_eq!(snapshot.pid, std::process::id());
-        assert!(!snapshot.identity_fingerprint.is_empty());
+        assert_ne!(snapshot.identity_fingerprint, "");
 
         // Pause sharing live
-        let resp = client::send_daemon_request(&paths, &DaemonRequest::SetSharing { enabled: false })
-            .await
-            .unwrap();
-        let DaemonResponse::Ack { snapshot: Some(s), .. } = resp else {
+        let resp =
+            client::send_daemon_request(&paths, &DaemonRequest::SetSharing { enabled: false })
+                .await
+                .unwrap();
+        let DaemonResponse::Ack {
+            snapshot: Some(s), ..
+        } = resp
+        else {
             panic!("expected Ack with snapshot, got {resp:?}");
         };
         assert!(!s.sharing_enabled);
@@ -2033,7 +2082,10 @@ mod tests {
         )
         .await
         .unwrap();
-        let DaemonResponse::Ack { snapshot: Some(s), .. } = resp else {
+        let DaemonResponse::Ack {
+            snapshot: Some(s), ..
+        } = resp
+        else {
             panic!("expected Ack with snapshot, got {resp:?}");
         };
         assert_eq!(s.strength, SeedingStrength::Helpful);
@@ -2048,11 +2100,31 @@ mod tests {
         )
         .await
         .unwrap();
-        let DaemonResponse::Ack { snapshot: Some(s), .. } = resp else {
+        let DaemonResponse::Ack {
+            snapshot: Some(s), ..
+        } = resp
+        else {
             panic!("expected Ack with snapshot, got {resp:?}");
         };
         assert!(s.stealth_mode);
         assert_eq!(s.socks5_proxy.as_deref(), Some("127.0.0.1:9050"));
+
+        // PanicStop wipes transient daemon.log cleanly
+        let log_file = paths.cache_dir.join("daemon.log");
+        std::fs::write(&log_file, "transient log line\n").unwrap();
+        let resp = client::send_daemon_request(
+            &paths,
+            &DaemonRequest::PanicStop {
+                rotate_identity: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(resp, DaemonResponse::Ack { .. }));
+        assert!(
+            !log_file.exists(),
+            "PanicStop must wipe transient daemon.log"
+        );
 
         // Graceful shutdown via IPC
         let resp = client::send_daemon_request(&paths, &DaemonRequest::Shutdown)
@@ -2064,10 +2136,5 @@ mod tests {
         assert!(client::wait_for_daemon_stopped(&paths, Duration::from_secs(3)).await);
         assert!(!default_daemon_socket_path(&paths.runtime_dir).exists());
         assert!(!default_daemon_pid_path(&paths.runtime_dir).exists());
-
-        // SAFETY: clean up env override.
-        unsafe {
-            std::env::remove_var("UNCENTRAL_HOME");
-        }
     }
 }

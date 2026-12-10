@@ -42,3 +42,9 @@ hex = { workspace = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+
+# Keep OS Keychain / Credential Manager enabled on macOS & Windows (built-in OS APIs,
+# zero extra system libs) so CLI/daemon share the same master key as uncentral-tray,
+# while Linux headless builds stay free of D-Bus/libsecret system dependencies.
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+uncentral-platform = { workspace = true, features = ["os-keyring"] }

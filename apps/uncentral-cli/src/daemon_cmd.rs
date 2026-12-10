@@ -151,9 +151,14 @@ async fn start_detached_daemon(
 
     let exe = std::env::current_exe().context("resolving current uncentral-ctl executable")?;
     let log_path = daemon_log_path(paths);
-    let log_file = OpenOptions::new()
-        .create(true)
-        .append(true)
+    let mut log_opts = OpenOptions::new();
+    log_opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        log_opts.mode(0o600);
+    }
+    let log_file = log_opts
         .open(&log_path)
         .with_context(|| format!("opening daemon log {}", log_path.display()))?;
     let log_err = log_file.try_clone()?;
@@ -320,7 +325,9 @@ async fn show_daemon_status(paths: &AppPaths, as_json: bool) -> Result<()> {
                 );
             } else {
                 println!("Uncentral daemon: stopped");
-                println!("Run `uncentral-ctl daemon start` (background) or `uncentral-ctl daemon` (foreground).");
+                println!(
+                    "Run `uncentral-ctl daemon start` (background) or `uncentral-ctl daemon` (foreground)."
+                );
             }
             Ok(())
         }
@@ -328,6 +335,7 @@ async fn show_daemon_status(paths: &AppPaths, as_json: bool) -> Result<()> {
 }
 
 fn show_daemon_logs(paths: &AppPaths, lines: usize, as_json: bool) -> Result<()> {
+    const MAX_LOG_TAIL_BYTES: u64 = 1024 * 1024;
     let path = daemon_log_path(paths);
     if !path.is_file() {
         if as_json {
@@ -344,7 +352,17 @@ fn show_daemon_logs(paths: &AppPaths, lines: usize, as_json: bool) -> Result<()>
         }
         return Ok(());
     }
-    let content = std::fs::read_to_string(&path)?;
+    let content = {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut f = std::fs::File::open(&path)?;
+        let len = f.metadata().map_or(0, |m| m.len());
+        if len > MAX_LOG_TAIL_BYTES {
+            let _ = f.seek(SeekFrom::End(-(MAX_LOG_TAIL_BYTES as i64)));
+        }
+        let mut buf = Vec::new();
+        f.take(MAX_LOG_TAIL_BYTES).read_to_end(&mut buf)?;
+        String::from_utf8_lossy(&buf).into_owned()
+    };
     let all: Vec<&str> = content.lines().collect();
     let start = all.len().saturating_sub(lines);
     let tail = &all[start..];
@@ -454,7 +472,10 @@ pub fn print_live_status(snap: &DaemonSnapshot) {
         "  Points & Streak: {} pts · {}-day streak · {} badges",
         snap.points_total, snap.streak_days, snap.badges_count
     );
-    println!("  Signed Proofs:   {} local epoch(s)", snap.signed_proofs_count);
+    println!(
+        "  Signed Proofs:   {} local epoch(s)",
+        snap.signed_proofs_count
+    );
     if !snap.active_downloads.is_empty() {
         let active_dl = snap
             .active_downloads
@@ -508,7 +529,11 @@ pub async fn handle_models_command(
                 "Local Models (live daemon pid {}, {} total{}):\n",
                 snapshot.pid,
                 filtered.len(),
-                if snapshot.scanning { ", scanning…" } else { "" }
+                if snapshot.scanning {
+                    ", scanning…"
+                } else {
+                    ""
+                }
             );
             for m in filtered {
                 let state_tag = if m.corrupted {
@@ -588,7 +613,10 @@ pub async fn handle_models_command(
     } else if models.is_empty() {
         println!("No local models detected (daemon stopped).");
     } else {
-        println!("Local Models (daemon stopped, {} detected):\n", models.len());
+        println!(
+            "Local Models (daemon stopped, {} detected):\n",
+            models.len()
+        );
         for m in &models {
             let tag = if m.seeding_enabled {
                 "ENABLED"
