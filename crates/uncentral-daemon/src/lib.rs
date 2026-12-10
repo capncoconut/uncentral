@@ -1,0 +1,2140 @@
+//! Headless Uncentral background daemon and control plane.
+//!
+//! Supervises the isolated `uncentral-seeder` BitTorrent worker, watches and hashes local model
+//! and dataset caches, enforces license & anti-malware policies, evaluates adaptive upload
+//! budgets, broadcasts anonymous Nostr NIP-94 / LAN mDNS listings, signs hourly contribution
+//! proofs, optionally serves the loopback `HF_ENDPOINT` mirror, and exposes a UID-authenticated
+//! local control IPC socket for `uncentral-ctl`.
+
+pub mod client;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use chrono::{Datelike, Local, Timelike};
+use tokio::process::{Child, Command};
+use tokio::sync::{mpsc, oneshot};
+use tracing::{debug, info, warn};
+use uncentral_adaptive::{AdaptiveState, SeedingBudget, evaluate_budget};
+use uncentral_agent::hf_mirror::{LocalHfMirror, MirrorConfig};
+use uncentral_agent::planner::{
+    ModelEnsureSpec, ProfileParam, download_magnet_to_hf_cache, ensure_model_for_mirror,
+};
+use uncentral_core::{
+    AppConfig, DetectedModel, ModelEcosystem, NetworkMode, SeedingStrength, StealthConfig,
+    VerificationStatus, format_bytes_human,
+};
+use uncentral_crypto::{LocalIdentity, generate_session_token};
+use uncentral_discovery::{LanCatalogBeacon, build_anonymous_nip94_model_event, publish_to_relay};
+use uncentral_hasher::{
+    SynthesizedTorrent, apply_official_sha256_map, fetch_hf_official_sha256_map_for_kind,
+    hash_and_verify_model, synthesize_hybrid_torrent,
+};
+use uncentral_ipc::{
+    DaemonDownloadJob, DaemonModelSnapshot, DaemonRequest, DaemonResponse, DaemonSnapshot,
+    DaemonState, IPC_TOKEN_ENV, SeederCommand, SeederEvent, TorrentSwarmMetric,
+    default_daemon_endpoint_path, default_daemon_pid_path, default_daemon_socket_path,
+    default_socket_path, read_frame, verify_auth_command, write_frame,
+};
+use uncentral_platform::{
+    AppPaths, collect_system_snapshot, detect_hash_concurrency_for_path,
+    load_or_create_master_key_with_fallback, set_launch_at_login,
+};
+use uncentral_points::{LocalPointsState, ModelEpochSample, finalize_epoch_and_sign};
+use uncentral_scanner::{ModelWatcher, ScanRoots, scan_all_async};
+use uncentral_storage::{EncryptedStore, OverrideAction, OverrideEvent};
+
+/// Runtime configuration for the headless Uncentral daemon.
+#[derive(Debug, Clone)]
+pub struct DaemonOptions {
+    /// BitTorrent TCP listen port passed to `uncentral-seeder` (`0` = ephemeral OS port).
+    pub port: u16,
+    /// Additional local model/dataset directories to scan alongside defaults and persisted config.
+    pub extra_scan_dirs: Vec<PathBuf>,
+    /// Force Stealth mode (Tor / SOCKS5 only, UDP/DHT/LSD disabled) on daemon startup.
+    pub force_stealth: bool,
+    /// Optional explicit SOCKS5 proxy address (`host:port`) when forcing Stealth mode.
+    pub socks5_proxy: Option<String>,
+    /// Optional loopback port to also host the local `HF_ENDPOINT` mirror inside the daemon.
+    pub mirror_port: Option<u16>,
+    /// When `mirror_port` is set, strictly disable huggingface.co fallback (local + P2P only).
+    pub offline_p2p_only: bool,
+    /// Optional explicit path to `uncentral-seeder` binary (defaults to sibling / `UNCENTRAL_SEEDER_BIN` / PATH).
+    pub seeder_bin: Option<PathBuf>,
+    /// Expose the local UID-authenticated control IPC socket (`uncentral-daemon.sock`).
+    pub enable_control_ipc: bool,
+    /// Skip spawning `uncentral-seeder` (useful for lightweight dry-run or test environments).
+    pub disable_seeder: bool,
+}
+
+impl Default for DaemonOptions {
+    fn default() -> Self {
+        Self {
+            port: 0,
+            extra_scan_dirs: Vec::new(),
+            force_stealth: false,
+            socks5_proxy: None,
+            mirror_port: None,
+            offline_p2p_only: false,
+            seeder_bin: None,
+            enable_control_ipc: true,
+            disable_seeder: false,
+        }
+    }
+}
+
+/// Control actions sent into the daemon event loop (from local IPC or embedded frontends).
+#[derive(Debug)]
+pub enum ControlAction {
+    ToggleMasterSeeding,
+    SetSharing(bool),
+    SetStrength(SeedingStrength),
+    ToggleModel(String),
+    SetModelSeeding {
+        model_query: String,
+        enabled: bool,
+    },
+    StartDownload {
+        repo_id: String,
+        rev: String,
+        is_dataset: bool,
+        magnet: Option<String>,
+    },
+    ToggleStealthMode,
+    SetStealth {
+        enabled: bool,
+        socks5_proxy: Option<String>,
+    },
+    ToggleLaunchAtLogin,
+    RescanNow,
+    PanicStop {
+        rotate_identity: Option<bool>,
+    },
+    Shutdown,
+}
+
+/// Envelope pairing a [`ControlAction`] with an optional oneshot reply channel for synchronous IPC.
+#[derive(Debug)]
+pub struct ActionEnvelope {
+    pub action: ControlAction,
+    pub reply: Option<oneshot::Sender<DaemonResponse>>,
+}
+
+impl ActionEnvelope {
+    /// Creates a fire-and-forget action envelope without a reply channel.
+    pub fn fire_and_forget(action: ControlAction) -> Self {
+        Self {
+            action,
+            reply: None,
+        }
+    }
+}
+
+/// Live view model maintained by the daemon control plane and shared with IPC / optional UI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DaemonViewModel {
+    pub pid: u32,
+    pub started_unix: i64,
+    pub state: DaemonState,
+    pub headline: String,
+    pub adaptive_reason: String,
+    pub points_line: String,
+    pub identity_fingerprint: String,
+    pub points_total: u64,
+    pub streak_days: u32,
+    pub badges_count: u32,
+    pub signed_proofs_count: u64,
+    pub month_bytes_uploaded: u64,
+    pub total_bytes_uploaded: u64,
+    pub current_upload_bps: u64,
+    pub max_upload_bps: u64,
+    pub total_connected_peers: u32,
+    pub seeder_running: bool,
+    pub mirror_endpoint: Option<String>,
+    pub scanning: bool,
+    pub config: AppConfig,
+    pub models: Vec<DetectedModel>,
+    pub swarm_metrics: HashMap<String, TorrentSwarmMetric>,
+    pub active_downloads: Vec<DaemonDownloadJob>,
+    pub panic_active: bool,
+}
+
+impl Default for DaemonViewModel {
+    fn default() -> Self {
+        Self {
+            pid: std::process::id(),
+            started_unix: Local::now().timestamp(),
+            state: DaemonState::Idle,
+            headline: String::from("Uncentral · Scanning local models…"),
+            adaptive_reason: String::from("Starting up"),
+            points_line: String::from("0 pts · Anonymous local mode"),
+            identity_fingerprint: String::from("…"),
+            points_total: 0,
+            streak_days: 0,
+            badges_count: 0,
+            signed_proofs_count: 0,
+            month_bytes_uploaded: 0,
+            total_bytes_uploaded: 0,
+            current_upload_bps: 0,
+            max_upload_bps: 0,
+            total_connected_peers: 0,
+            seeder_running: false,
+            mirror_endpoint: None,
+            scanning: true,
+            config: AppConfig::default(),
+            models: Vec::new(),
+            swarm_metrics: HashMap::new(),
+            active_downloads: Vec::new(),
+            panic_active: false,
+        }
+    }
+}
+
+impl DaemonViewModel {
+    /// Converts the internal view model into a serializable, zero-PII [`DaemonSnapshot`].
+    pub fn to_snapshot(&self, uptime_secs: u64) -> DaemonSnapshot {
+        let models = self
+            .models
+            .iter()
+            .map(|m| {
+                let ecosystem = match m.ecosystem {
+                    ModelEcosystem::HuggingFace => "Hugging Face",
+                    ModelEcosystem::HuggingFaceDataset => "Hugging Face Dataset",
+                    ModelEcosystem::Ollama => "Ollama",
+                    ModelEcosystem::LmStudio => "LM Studio",
+                    ModelEcosystem::Mlx => "MLX",
+                    ModelEcosystem::LooseWeights | _ => "Local Weights",
+                };
+                let infohash_v2 = m.infohash.and_then(|ih| ih.v2.map(|v2| v2.to_hex()));
+                let magnet_uri = m.infohash.map(|ih| {
+                    let mut parts = Vec::new();
+                    if let Some(v1) = ih.v1 {
+                        parts.push(format!("xt=urn:btih:{}", v1.to_hex()));
+                    }
+                    if let Some(v2) = ih.v2 {
+                        parts.push(format!("xt=urn:btmh:1220{}", v2.to_hex()));
+                    }
+                    format!("magnet:?{}", parts.join("&"))
+                });
+                let quarantine_reason = match &m.verification {
+                    VerificationStatus::Mismatch { file, reason } => {
+                        Some(format!("{file}: {reason}"))
+                    }
+                    _ => None,
+                };
+                let metric = self.swarm_metrics.get(&m.id);
+                DaemonModelSnapshot {
+                    id: m.id.clone(),
+                    name: m.display_name.clone(),
+                    repo_id: m.hf_repo_id.clone(),
+                    revision: m.hf_revision.clone(),
+                    ecosystem: ecosystem.to_owned(),
+                    size_bytes: m.total_bytes,
+                    license: m.license.display_badge(),
+                    auto_seed_eligible: m.license.allows_auto_seed(),
+                    verified: m.verification.is_official_verified(),
+                    corrupted: m.verification.is_corrupted(),
+                    quarantine_reason,
+                    seeding_enabled: m.seeding_enabled,
+                    uploaded_bytes: metric.map_or(0, |x| x.uploaded_bytes),
+                    upload_bps: metric.map_or(0, |x| x.upload_bps),
+                    connected_peers: metric.map_or(0, |x| x.connected_peers),
+                    estimated_seeders: metric.map_or(1, |x| x.estimated_seeders.max(1)),
+                    infohash_v2,
+                    magnet_uri,
+                    web_seed_url: m.web_seed_url.clone(),
+                }
+            })
+            .collect();
+
+        let (stealth_mode, socks5_proxy) = match &self.config.network_mode {
+            NetworkMode::Everyday => (false, None),
+            NetworkMode::Stealth(cfg) => (true, cfg.socks5_proxy.clone()),
+        };
+
+        DaemonSnapshot {
+            pid: self.pid,
+            uptime_secs,
+            state: self.state,
+            headline: self.headline.clone(),
+            adaptive_reason: self.adaptive_reason.clone(),
+            identity_fingerprint: self.identity_fingerprint.clone(),
+            points_total: self.points_total,
+            streak_days: self.streak_days,
+            badges_count: self.badges_count,
+            signed_proofs_count: self.signed_proofs_count,
+            shared_bytes_month: self.month_bytes_uploaded,
+            total_bytes_uploaded: self.total_bytes_uploaded,
+            current_upload_bps: self.current_upload_bps,
+            max_upload_bps: self.max_upload_bps,
+            total_connected_peers: self.total_connected_peers,
+            seeder_running: self.seeder_running,
+            mirror_endpoint: self.mirror_endpoint.clone(),
+            sharing_enabled: self.config.master_seeding_enabled && !self.panic_active,
+            strength: self.config.strength,
+            stealth_mode,
+            socks5_proxy,
+            panic_active: self.panic_active,
+            scanning: self.scanning,
+            models,
+            active_downloads: self.active_downloads.clone(),
+        }
+    }
+
+    /// Serializes a zero-PII JSON snapshot compatible with the embedded desktop UI.
+    pub fn to_desktop_snapshot_json(&self) -> String {
+        let strength = match self.config.strength {
+            SeedingStrength::Gentle => "gentle",
+            SeedingStrength::Balanced => "balanced",
+            SeedingStrength::Helpful => "helpful",
+        };
+        let snap = self.to_snapshot(0);
+        let payload = serde_json::json!({
+            "headline": snap.headline,
+            "adaptiveReason": snap.adaptive_reason,
+            "identityFingerprint": snap.identity_fingerprint,
+            "pointsTotal": snap.points_total,
+            "streakDays": snap.streak_days,
+            "sharedBytesMonth": snap.shared_bytes_month,
+            "currentUploadBps": snap.current_upload_bps,
+            "totalConnectedPeers": snap.total_connected_peers,
+            "sharingEnabled": snap.sharing_enabled,
+            "strength": strength,
+            "stealthMode": snap.stealth_mode,
+            "panicActive": snap.panic_active,
+            "scanning": snap.scanning,
+            "models": snap.models,
+            "activeDownloads": snap.active_downloads,
+        });
+        serde_json::to_string(&payload).unwrap_or_else(|_| String::from("{}"))
+    }
+}
+
+/// Runs the standalone headless Uncentral daemon until `SIGINT`/`SIGTERM` or IPC `Shutdown`.
+pub async fn run_headless_daemon(options: DaemonOptions) -> Result<()> {
+    let view_state = Arc::new(Mutex::new(DaemonViewModel::default()));
+    let (action_tx, action_rx) = mpsc::channel::<ActionEnvelope>(64);
+
+    // Forward OS termination signals into a graceful `Shutdown` action.
+    let sig_tx = action_tx.clone();
+    tokio::spawn(async move {
+        wait_for_shutdown_signal().await;
+        info!("received termination signal; shutting down Uncentral daemon cleanly");
+        let _ = sig_tx
+            .send(ActionEnvelope::fire_and_forget(ControlAction::Shutdown))
+            .await;
+    });
+
+    run_control_plane(options, action_tx, action_rx, view_state, || {}).await
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            () = async {
+                if let Some(ref mut s) = sigterm {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+struct RuntimeFilesGuard {
+    socket_path: PathBuf,
+    pid_path: PathBuf,
+    endpoint_path: PathBuf,
+    active: bool,
+}
+
+impl Drop for RuntimeFilesGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = std::fs::remove_file(&self.socket_path);
+            let _ = std::fs::remove_file(&self.pid_path);
+            let _ = std::fs::remove_file(&self.endpoint_path);
+        }
+    }
+}
+
+struct ManagedSeeder {
+    child: Child,
+    #[cfg(unix)]
+    stream: tokio::net::UnixStream,
+    #[cfg(not(unix))]
+    stream: tokio::net::TcpStream,
+    socket_path: PathBuf,
+}
+
+impl ManagedSeeder {
+    async fn send_command(&mut self, cmd: &SeederCommand) -> Result<SeederEvent> {
+        write_frame(&mut self.stream, cmd).await?;
+        let ev: SeederEvent = read_frame(&mut self.stream).await?;
+        Ok(ev)
+    }
+
+    async fn kill_immediately(&mut self) {
+        let _ = self.child.kill().await;
+        let _ = std::fs::remove_file(&self.socket_path);
+    }
+}
+
+async fn spawn_isolated_seeder(
+    paths: &AppPaths,
+    network_mode: &NetworkMode,
+    options: &DaemonOptions,
+) -> Result<ManagedSeeder> {
+    let socket_path = default_socket_path(&paths.runtime_dir);
+    let token = generate_session_token();
+    let token_hex = hex::encode(*token);
+
+    let seeder_bin = locate_seeder_binary(options.seeder_bin.as_ref())?;
+
+    #[cfg(unix)]
+    let mut managed = {
+        let listener = uncentral_ipc::unix_transport::bind_secure_socket(&socket_path)?;
+
+        let mut cmd = Command::new(&seeder_bin);
+        cmd.arg("--socket")
+            .arg(&socket_path)
+            .env(IPC_TOKEN_ENV, &token_hex)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit());
+        if options.port > 0 {
+            cmd.arg("--port").arg(options.port.to_string());
+        }
+        if network_mode.is_stealth() {
+            cmd.arg("--stealth");
+        }
+
+        let child = cmd
+            .spawn()
+            .with_context(|| format!("spawning {}", seeder_bin.display()))?;
+
+        let (mut stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .context("timed out waiting for uncentral-seeder IPC handshake")??;
+        uncentral_ipc::unix_transport::verify_peer_same_uid(&stream)?;
+
+        let auth_cmd: SeederCommand = read_frame(&mut stream).await?;
+        verify_auth_command(&auth_cmd, &token)?;
+        let ack: SeederEvent = read_frame(&mut stream).await?;
+        debug!(?ack, "isolated seeder authenticated over local Unix socket");
+
+        ManagedSeeder {
+            child,
+            stream,
+            socket_path,
+        }
+    };
+
+    #[cfg(not(unix))]
+    let mut managed = {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let mut cmd = Command::new(&seeder_bin);
+        cmd.arg("--socket")
+            .arg(addr.to_string())
+            .env(IPC_TOKEN_ENV, &token_hex)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit());
+        if options.port > 0 {
+            cmd.arg("--port").arg(options.port.to_string());
+        }
+        if network_mode.is_stealth() {
+            cmd.arg("--stealth");
+        }
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let child = cmd.spawn()?;
+
+        let (mut stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .context("timed out waiting for uncentral-seeder handshake")??;
+        let auth_cmd: SeederCommand = read_frame(&mut stream).await?;
+        verify_auth_command(&auth_cmd, &token)?;
+        let ack: SeederEvent = read_frame(&mut stream).await?;
+        debug!(?ack, "isolated seeder authenticated over loopback IPC");
+
+        ManagedSeeder {
+            child,
+            stream,
+            socket_path,
+        }
+    };
+
+    // Synchronize the exact NetworkMode (including custom SOCKS5 proxy) immediately on boot.
+    let _ = managed
+        .send_command(&SeederCommand::SetNetworkMode {
+            mode: network_mode.clone(),
+        })
+        .await;
+    Ok(managed)
+}
+
+fn locate_seeder_binary(explicit: Option<&PathBuf>) -> Result<PathBuf> {
+    if let Some(path) = explicit {
+        return Ok(path.clone());
+    }
+    if let Some(env_bin) = std::env::var_os("UNCENTRAL_SEEDER_BIN").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(env_bin));
+    }
+    let exe = std::env::current_exe()?;
+    let bin_name = if cfg!(windows) {
+        "uncentral-seeder.exe"
+    } else {
+        "uncentral-seeder"
+    };
+    if let Some(dir) = exe.parent() {
+        let sibling = dir.join(bin_name);
+        if sibling.is_file() {
+            return Ok(sibling);
+        }
+    }
+    Ok(PathBuf::from(bin_name))
+}
+
+/// Runs the asynchronous control-plane loop until `Shutdown` is received.
+///
+/// Used directly by `run_headless_daemon` and optionally by GUI frontends.
+pub async fn run_control_plane(
+    options: DaemonOptions,
+    action_tx: mpsc::Sender<ActionEnvelope>,
+    mut action_rx: mpsc::Receiver<ActionEnvelope>,
+    view_state: Arc<Mutex<DaemonViewModel>>,
+    notify_ui: impl Fn() + Send + Sync + 'static,
+) -> Result<()> {
+    let started_at = Instant::now();
+    let paths = AppPaths::resolve();
+    paths.ensure_dirs()?;
+
+    // Prevent launching duplicate daemons on the same runtime_dir.
+    if options.enable_control_ipc
+        && let Some((existing_pid, _)) = client::probe_daemon(&paths).await
+    {
+        bail!("Uncentral daemon is already running (pid {existing_pid})");
+    }
+
+    let master_key = load_or_create_master_key_with_fallback(&paths)?;
+    let dek = master_key.derive_db_key()?;
+    let id_wrap = master_key.derive_identity_wrap_key()?;
+
+    let store = EncryptedStore::open(&paths.db_path, dek, id_wrap)?;
+    let mut identity = store.load_or_create_identity()?;
+    let mut config = store.load_config()?;
+
+    if options.force_stealth {
+        let mut sc = match config.network_mode {
+            NetworkMode::Stealth(existing) => existing,
+            NetworkMode::Everyday => StealthConfig::default(),
+        };
+        if let Some(ref proxy) = options.socks5_proxy {
+            sc.socks5_proxy = Some(proxy.clone());
+        }
+        config.network_mode = NetworkMode::Stealth(sc);
+    }
+
+    let mut effective_extra_dirs = config.extra_scan_dirs.clone();
+    let mut dirs_changed = false;
+    for dir in &options.extra_scan_dirs {
+        if !effective_extra_dirs.contains(dir) {
+            effective_extra_dirs.push(dir.clone());
+            dirs_changed = true;
+        }
+    }
+    if dirs_changed {
+        config.extra_scan_dirs.clone_from(&effective_extra_dirs);
+        let _ = store.save_config(&config);
+    }
+
+    let mut points: LocalPointsState = store
+        .get_encrypted_json("local_points_state")?
+        .unwrap_or_default();
+    let mut signed_proofs_count = store.load_all_signed_proofs().map_or(0, |v| v.len() as u64);
+
+    // Optional embedded local HF_ENDPOINT mirror inside the daemon
+    let mut mirror_endpoint: Option<String> = None;
+    let mut mirror_task: Option<tokio::task::JoinHandle<()>> = None;
+    if let Some(mport) = options.mirror_port {
+        let mirror = LocalHfMirror::bind(
+            MirrorConfig {
+                port: mport,
+                offline_p2p_only: options.offline_p2p_only,
+                extra_scan_dirs: effective_extra_dirs.clone(),
+            },
+            paths.clone(),
+            master_key.clone(),
+        )
+        .await
+        .context("binding embedded HF_ENDPOINT mirror")?;
+        let addr = mirror.local_addr();
+        let endpoint = format!("http://{addr}");
+        info!(hf_endpoint = %endpoint, offline_p2p_only = options.offline_p2p_only, "embedded HF_ENDPOINT mirror started");
+        mirror_endpoint = Some(endpoint);
+        mirror_task = Some(tokio::spawn(async move {
+            if let Err(err) = mirror.serve().await {
+                warn!(error = %err, "embedded HF_ENDPOINT mirror exited");
+            }
+        }));
+    }
+
+    let mut panic_active = false;
+    let mut models: Vec<DetectedModel> = Vec::new();
+    let mut scanning = true;
+    let mut live_swarm = LiveSwarmState::default();
+
+    let mut seeder: Option<ManagedSeeder> = if options.disable_seeder {
+        None
+    } else {
+        match spawn_isolated_seeder(&paths, &config.network_mode, &options).await {
+            Ok(s) => Some(s),
+            Err(err) => {
+                warn!(error = %err, "could not start uncentral-seeder child process yet");
+                None
+            }
+        }
+    };
+    let mut lan_beacon: Option<LanCatalogBeacon> = None;
+
+    // Publish initial identity + config immediately (<20 ms).
+    let mut last_budget = evaluate_budget(
+        &collect_system_snapshot(&config, panic_active, 0, 0).await,
+        &[],
+    );
+    update_view(
+        &view_state,
+        &config,
+        &models,
+        &points,
+        signed_proofs_count,
+        &identity,
+        &last_budget,
+        &live_swarm,
+        seeder.is_some(),
+        mirror_endpoint.as_deref(),
+        panic_active,
+        scanning,
+    );
+    notify_ui();
+
+    // Start local authenticated daemon control IPC server if enabled.
+    let sock_path = default_daemon_socket_path(&paths.runtime_dir);
+    let pid_path = default_daemon_pid_path(&paths.runtime_dir);
+    let ep_path = default_daemon_endpoint_path(&paths.runtime_dir);
+    let mut _runtime_guard = RuntimeFilesGuard {
+        socket_path: sock_path.clone(),
+        pid_path: pid_path.clone(),
+        endpoint_path: ep_path.clone(),
+        active: false,
+    };
+    let mut ipc_server_task: Option<tokio::task::JoinHandle<()>> = None;
+
+    if options.enable_control_ipc {
+        let _ = std::fs::write(&pid_path, std::process::id().to_string());
+        ipc_server_task = Some(
+            spawn_control_ipc_server(
+                &paths,
+                Arc::clone(&view_state),
+                action_tx.clone(),
+                started_at,
+            )
+            .await?,
+        );
+        _runtime_guard.active = true;
+        info!(
+            pid = std::process::id(),
+            socket = %sock_path.display(),
+            identity = %identity.anonymous_fingerprint(),
+            "Uncentral headless daemon control IPC ready"
+        );
+    }
+
+    // Non-blocking FS watcher
+    let roots = ScanRoots::discover_default(&effective_extra_dirs);
+    let (fs_tx, mut fs_rx) = mpsc::channel::<()>(4);
+    let _watcher = ModelWatcher::start(&roots, fs_tx).ok();
+
+    let (index_tx, mut index_rx) = mpsc::channel::<IndexUpdate>(32);
+    let (dl_tx, mut dl_rx) = mpsc::channel::<DownloadUpdate>(16);
+
+    spawn_background_scan(
+        roots.clone(),
+        paths.db_path.clone(),
+        master_key.clone(),
+        config.clone(),
+        index_tx.clone(),
+    );
+
+    let mut adaptive_tick = tokio::time::interval(Duration::from_secs(20));
+    let mut proof_tick = tokio::time::interval(Duration::from_secs(3600));
+    let mut last_uploaded_snapshot: u64 = 0;
+    let mut last_sent_budget: Option<SeedingBudget> = None;
+
+    loop {
+        tokio::select! {
+            Some(update) = index_rx.recv() => {
+                match update {
+                    IndexUpdate::Discovered(mut discovered) => {
+                        for m in &mut discovered {
+                            if let Ok(Some(override_val)) = store.get_model_seeding_override(&m.id) {
+                                m.seeding_enabled = override_val;
+                            }
+                        }
+                        models = discovered;
+                    }
+                    IndexUpdate::ModelReady(indexed, synth) => {
+                        let indexed = *indexed;
+                        if let Some(slot) = models.iter_mut().find(|m| m.id == indexed.id) {
+                            let user_toggle = slot.seeding_enabled;
+                            *slot = indexed;
+                            if !slot.verification.is_corrupted() {
+                                slot.seeding_enabled = user_toggle;
+                            }
+                            if let Some(synth) = synth.map(|b| *b) {
+                                slot.infohash = Some(synth.infohash);
+                                if slot.seeding_enabled && !slot.verification.is_corrupted() {
+                                    if let Some(s) = seeder.as_mut() {
+                                        let _ = s
+                                            .send_command(&SeederCommand::AddSeed {
+                                                model_id: slot.id.clone(),
+                                                infohash: synth.infohash,
+                                                torrent_bytes: synth.torrent_bytes,
+                                                file_paths: slot
+                                                    .files
+                                                    .iter()
+                                                    .map(|f| (f.relative_path.clone(), f.disk_path.clone()))
+                                                    .collect(),
+                                                web_seed_url: slot.web_seed_url.clone(),
+                                                super_seeding: true,
+                                            })
+                                            .await;
+                                    }
+                                    if config.enable_nostr_catalog && slot.license.allows_auto_seed() {
+                                        let allowed_relays: Vec<String> = config
+                                            .nostr_relays
+                                            .iter()
+                                            .filter(|relay| match &config.network_mode {
+                                                NetworkMode::Everyday => true,
+                                                NetworkMode::Stealth(cfg) => {
+                                                    cfg.should_auto_publish_relay(relay)
+                                                }
+                                            })
+                                            .cloned()
+                                            .collect();
+                                        if !allowed_relays.is_empty()
+                                            && let Ok(ev) = build_anonymous_nip94_model_event(
+                                                slot,
+                                                &synth.magnet_uri,
+                                            )
+                                        {
+                                            for relay in allowed_relays {
+                                                let ev_clone = ev.clone();
+                                                let mode = config.network_mode.clone();
+                                                tokio::spawn(async move {
+                                                    let _ = publish_to_relay(&relay, &ev_clone, &mode).await;
+                                                });
+                                            }
+                                        }
+                                    }
+                                    if config.enable_lan_mdns_catalog
+                                        && matches!(config.network_mode, NetworkMode::Everyday)
+                                        && lan_beacon.is_none()
+                                    {
+                                        lan_beacon = LanCatalogBeacon::start(
+                                            "node",
+                                            if options.port > 0 { options.port } else { 6881 },
+                                            &synth.infohash.canonical_id(),
+                                        )
+                                        .ok();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    IndexUpdate::Finished => {
+                        scanning = false;
+                        info!(count = models.len(), "completed background model indexing");
+                    }
+                }
+                if update_view(
+                    &view_state,
+                    &config,
+                    &models,
+                    &points,
+                    signed_proofs_count,
+                    &identity,
+                    &last_budget,
+                    &live_swarm,
+                    seeder.is_some(),
+                    mirror_endpoint.as_deref(),
+                    panic_active,
+                    scanning,
+                ) {
+                    notify_ui();
+                }
+            }
+            Some(dl_update) = dl_rx.recv() => {
+                let mut should_rescan = false;
+                if let Some(job) = live_swarm
+                    .active_downloads
+                    .iter_mut()
+                    .find(|j| j.id == dl_update.id)
+                {
+                    if dl_update.status == "completed" {
+                        should_rescan = true;
+                    }
+                    job.status = dl_update.status;
+                    job.source = dl_update.source;
+                    job.message = dl_update.message;
+                }
+                if should_rescan {
+                    scanning = true;
+                    let r = ScanRoots::discover_default(&effective_extra_dirs);
+                    spawn_background_scan(
+                        r,
+                        paths.db_path.clone(),
+                        master_key.clone(),
+                        config.clone(),
+                        index_tx.clone(),
+                    );
+                }
+                if update_view(
+                    &view_state,
+                    &config,
+                    &models,
+                    &points,
+                    signed_proofs_count,
+                    &identity,
+                    &last_budget,
+                    &live_swarm,
+                    seeder.is_some(),
+                    mirror_endpoint.as_deref(),
+                    panic_active,
+                    scanning,
+                ) {
+                    notify_ui();
+                }
+            }
+            Some(envelope) = action_rx.recv() => {
+                let mut should_break = false;
+                let reply_msg: Result<String, String>;
+
+                match envelope.action {
+                    ControlAction::ToggleMasterSeeding => {
+                        config.master_seeding_enabled = !config.master_seeding_enabled;
+                        if config.master_seeding_enabled {
+                            panic_active = false;
+                            if seeder.is_none() && !options.disable_seeder {
+                                seeder =
+                                    spawn_isolated_seeder(&paths, &config.network_mode, &options)
+                                        .await
+                                        .ok();
+                                if seeder.is_some() {
+                                    reseed_enabled_models(
+                                        &models,
+                                        &paths.db_path,
+                                        &master_key,
+                                        &index_tx,
+                                    );
+                                }
+                            }
+                        }
+                        let _ = store.save_config(&config);
+                        record_manual_override(
+                            &store,
+                            if config.master_seeding_enabled {
+                                OverrideAction::Resumed
+                            } else {
+                                OverrideAction::Paused
+                            },
+                        );
+                        reply_msg = Ok(if config.master_seeding_enabled {
+                            String::from("Sharing enabled")
+                        } else {
+                            String::from("Sharing paused")
+                        });
+                    }
+                    ControlAction::SetSharing(enabled) => {
+                        config.master_seeding_enabled = enabled;
+                        if enabled {
+                            panic_active = false;
+                            if seeder.is_none() && !options.disable_seeder {
+                                seeder =
+                                    spawn_isolated_seeder(&paths, &config.network_mode, &options)
+                                        .await
+                                        .ok();
+                                if seeder.is_some() {
+                                    reseed_enabled_models(
+                                        &models,
+                                        &paths.db_path,
+                                        &master_key,
+                                        &index_tx,
+                                    );
+                                }
+                            }
+                        }
+                        let _ = store.save_config(&config);
+                        record_manual_override(
+                            &store,
+                            if enabled {
+                                OverrideAction::Resumed
+                            } else {
+                                OverrideAction::Paused
+                            },
+                        );
+                        reply_msg = Ok(if enabled {
+                            String::from("Sharing enabled")
+                        } else {
+                            String::from("Sharing paused")
+                        });
+                    }
+                    ControlAction::SetStrength(new_strength) => {
+                        let prev = config.strength;
+                        config.strength = new_strength;
+                        let _ = store.save_config(&config);
+                        let dir = match (prev, new_strength) {
+                            (SeedingStrength::Helpful, _)
+                            | (SeedingStrength::Balanced, SeedingStrength::Gentle) => {
+                                OverrideAction::ReducedStrength
+                            }
+                            _ => OverrideAction::IncreasedStrength,
+                        };
+                        record_manual_override(&store, dir);
+                        reply_msg = Ok(format!("Seeding strength set to {new_strength}"));
+                    }
+                    ControlAction::ToggleModel(model_id) => {
+                        if let Some(m) = models.iter_mut().find(|m| m.id == model_id) {
+                            if m.verification.is_corrupted() {
+                                reply_msg = Err(format!(
+                                    "model '{}' is quarantined due to hash mismatch",
+                                    m.display_name
+                                ));
+                            } else {
+                                let next = !m.seeding_enabled;
+                                m.seeding_enabled = next;
+                                let _ = store.set_model_seeding_override(&m.id, next);
+                                if next {
+                                    if !scanning || m.infohash.is_some() {
+                                        spawn_single_model_index(
+                                            m.clone(),
+                                            paths.db_path.clone(),
+                                            master_key.clone(),
+                                            index_tx.clone(),
+                                        );
+                                    }
+                                } else {
+                                    remove_seed_from_seeder(&m.id, &mut seeder).await;
+                                }
+                                reply_msg = Ok(format!(
+                                    "Model '{}' seeding {}",
+                                    m.display_name,
+                                    if next { "enabled" } else { "disabled" }
+                                ));
+                            }
+                        } else {
+                            reply_msg = Err(format!("model not found: {model_id}"));
+                        }
+                    }
+                    ControlAction::SetModelSeeding {
+                        model_query,
+                        enabled,
+                    } => match resolve_model_index(&models, &model_query) {
+                        Ok(idx) => {
+                            let m = &mut models[idx];
+                            if m.verification.is_corrupted() && enabled {
+                                reply_msg = Err(format!(
+                                    "refusing to seed quarantined model '{}' (hash mismatch)",
+                                    m.display_name
+                                ));
+                            } else {
+                                m.seeding_enabled = enabled;
+                                let _ = store.set_model_seeding_override(&m.id, enabled);
+                                if enabled {
+                                    if !scanning || m.infohash.is_some() {
+                                        spawn_single_model_index(
+                                            m.clone(),
+                                            paths.db_path.clone(),
+                                            master_key.clone(),
+                                            index_tx.clone(),
+                                        );
+                                    }
+                                } else {
+                                    remove_seed_from_seeder(&m.id, &mut seeder).await;
+                                }
+                                reply_msg = Ok(format!(
+                                    "Model '{}' ({}) seeding {}",
+                                    m.display_name,
+                                    m.id,
+                                    if enabled { "enabled" } else { "disabled" }
+                                ));
+                            }
+                        }
+                        Err(err_msg) => {
+                            reply_msg = Err(err_msg);
+                        }
+                    },
+                    ControlAction::StartDownload {
+                        repo_id,
+                        rev,
+                        is_dataset,
+                        magnet,
+                    } => {
+                        let job_id = format!(
+                            "dl-{}-{}",
+                            if is_dataset { "ds" } else { "model" },
+                            Local::now().timestamp_millis()
+                        );
+                        let source_label = if magnet.is_some() {
+                            String::from("p2p-magnet")
+                        } else {
+                            String::from("bep19+p2p")
+                        };
+                        live_swarm
+                            .active_downloads
+                            .retain(|j| j.status == "downloading");
+                        live_swarm.active_downloads.push(DaemonDownloadJob {
+                            id: job_id.clone(),
+                            repo_id: repo_id.clone(),
+                            is_dataset,
+                            status: String::from("downloading"),
+                            source: source_label,
+                            message: if magnet.is_some() {
+                                String::from(
+                                    "Fetching verified ut_metadata and pieces from BitTorrent swarm…",
+                                )
+                            } else {
+                                String::from(
+                                    "Downloading via BEP-19 web seeds (with automatic P2P fallback)…",
+                                )
+                            },
+                        });
+                        let cfg_clone = config.clone();
+                        let paths_clone = paths.clone();
+                        let tx_clone = dl_tx.clone();
+                        let repo_for_msg = repo_id.clone();
+                        let job_for_msg = job_id.clone();
+                        tokio::spawn(async move {
+                            let res = if let Some(ref mag) = magnet {
+                                download_magnet_to_hf_cache(
+                                    mag,
+                                    &repo_id,
+                                    &rev,
+                                    is_dataset,
+                                    &[],
+                                    None,
+                                    &paths_clone,
+                                    &cfg_clone,
+                                )
+                                .await
+                                .map(|_| String::from("p2p-swarm"))
+                            } else {
+                                let spec = ModelEnsureSpec {
+                                    repo_id: repo_id.clone(),
+                                    rev: rev.clone(),
+                                    verify: true,
+                                    online: true,
+                                    profile: ProfileParam::Auto,
+                                    dataset: is_dataset,
+                                    magnet: None,
+                                    peers: Vec::new(),
+                                    extra_dirs: Vec::new(),
+                                };
+                                ensure_model_for_mirror(&spec, &paths_clone, &cfg_clone, false)
+                                    .await
+                                    .map(|v| {
+                                        v["source"]
+                                            .as_str()
+                                            .unwrap_or("local-cache")
+                                            .to_owned()
+                                    })
+                            };
+                            let update = match res {
+                                Ok(src) => DownloadUpdate {
+                                    id: job_id,
+                                    status: String::from("completed"),
+                                    source: src,
+                                    message: String::from(
+                                        "Verified and installed into native Hugging Face cache",
+                                    ),
+                                },
+                                Err(err) => DownloadUpdate {
+                                    id: job_id,
+                                    status: String::from("failed"),
+                                    source: String::from("error"),
+                                    message: err.to_string(),
+                                },
+                            };
+                            let _ = tx_clone.send(update).await;
+                        });
+                        reply_msg = Ok(format!("Queued download {job_for_msg} for {repo_for_msg}"));
+                    }
+                    ControlAction::ToggleStealthMode => {
+                        let entering_stealth = matches!(config.network_mode, NetworkMode::Everyday);
+                        persist_stealth_mode(
+                            entering_stealth,
+                            None,
+                            &mut config,
+                            &store,
+                            &mut lan_beacon,
+                        );
+                        sync_network_mode_to_seeder(&config.network_mode, &mut seeder).await;
+                        reply_msg = Ok(if entering_stealth {
+                            String::from("Stealth mode enabled (Tor/SOCKS5 only)")
+                        } else {
+                            String::from("Stealth mode disabled (Everyday P2P)")
+                        });
+                    }
+                    ControlAction::SetStealth {
+                        enabled,
+                        socks5_proxy,
+                    } => {
+                        persist_stealth_mode(
+                            enabled,
+                            socks5_proxy,
+                            &mut config,
+                            &store,
+                            &mut lan_beacon,
+                        );
+                        sync_network_mode_to_seeder(&config.network_mode, &mut seeder).await;
+                        reply_msg = Ok(if enabled {
+                            String::from("Stealth mode enabled (Tor/SOCKS5 only)")
+                        } else {
+                            String::from("Stealth mode disabled (Everyday P2P)")
+                        });
+                    }
+                    ControlAction::ToggleLaunchAtLogin => {
+                        config.launch_at_login = !config.launch_at_login;
+                        if let Ok(exe) = std::env::current_exe() {
+                            let _ = set_launch_at_login(config.launch_at_login, &exe);
+                        }
+                        let _ = store.save_config(&config);
+                        reply_msg = Ok(format!(
+                            "Launch at login {}",
+                            if config.launch_at_login {
+                                "enabled"
+                            } else {
+                                "disabled"
+                            }
+                        ));
+                    }
+                    ControlAction::RescanNow => {
+                        scanning = true;
+                        let r = ScanRoots::discover_default(&effective_extra_dirs);
+                        spawn_background_scan(
+                            r,
+                            paths.db_path.clone(),
+                            master_key.clone(),
+                            config.clone(),
+                            index_tx.clone(),
+                        );
+                        reply_msg = Ok(String::from("Triggered local model rescan"));
+                    }
+                    ControlAction::PanicStop { rotate_identity } => {
+                        warn!("PANIC MODE triggered");
+                        panic_active = true;
+                        config.master_seeding_enabled = false;
+                        live_swarm = LiveSwarmState::default();
+                        if let Some(mut s) = seeder.take() {
+                            s.kill_immediately().await;
+                        }
+                        if let Some(beacon) = lan_beacon.take() {
+                            beacon.shutdown();
+                        }
+                        let _ = std::fs::remove_dir_all(&paths.staging_dir);
+                        let _ = std::fs::remove_file(paths.cache_dir.join("daemon.log"));
+                        let _ = store.wipe_transient_state();
+                        let should_rotate =
+                            rotate_identity.unwrap_or(config.rotate_identity_on_panic);
+                        if should_rotate {
+                            identity = LocalIdentity::generate();
+                            let _ = store.save_identity(&identity);
+                        }
+                        let _ = store.save_config(&config);
+                        reply_msg = Ok(if should_rotate {
+                            format!(
+                                "Panic stop complete; seeder killed, transient state wiped, identity rotated to {}",
+                                identity.anonymous_fingerprint()
+                            )
+                        } else {
+                            String::from("Panic stop complete; seeder killed and transient state wiped")
+                        });
+                        if config.quit_on_panic {
+                            should_break = true;
+                        }
+                    }
+                    ControlAction::Shutdown => {
+                        if let Some(mut s) = seeder.take() {
+                            let _ = s.send_command(&SeederCommand::Shutdown).await;
+                            s.kill_immediately().await;
+                        }
+                        if let Some(beacon) = lan_beacon.take() {
+                            beacon.shutdown();
+                        }
+                        reply_msg = Ok(String::from("Daemon shutting down"));
+                        should_break = true;
+                    }
+                }
+
+                let since = Local::now().timestamp() - 45 * 86_400;
+                let overrides = store.load_override_events(since).unwrap_or_default();
+                let snap = collect_system_snapshot(&config, panic_active, 0, 0).await;
+                last_budget = evaluate_budget(&snap, &overrides);
+                apply_budget_to_seeder(&mut seeder, &last_budget, &mut last_sent_budget).await;
+                if update_view(
+                    &view_state,
+                    &config,
+                    &models,
+                    &points,
+                    signed_proofs_count,
+                    &identity,
+                    &last_budget,
+                    &live_swarm,
+                    seeder.is_some(),
+                    mirror_endpoint.as_deref(),
+                    panic_active,
+                    scanning,
+                ) {
+                    notify_ui();
+                }
+
+                if let Some(tx) = envelope.reply {
+                    let resp = match reply_msg {
+                        Ok(message) => {
+                            let snapshot = snapshot_from_state(&view_state, started_at);
+                            DaemonResponse::Ack {
+                                message,
+                                snapshot: Some(Box::new(snapshot)),
+                            }
+                        }
+                        Err(message) => DaemonResponse::Error { message },
+                    };
+                    let _ = tx.send(resp);
+                }
+
+                if should_break {
+                    break;
+                }
+            }
+            Some(()) = fs_rx.recv() => {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                while fs_rx.try_recv().is_ok() {}
+                scanning = true;
+                let r = ScanRoots::discover_default(&effective_extra_dirs);
+                spawn_background_scan(
+                    r,
+                    paths.db_path.clone(),
+                    master_key.clone(),
+                    config.clone(),
+                    index_tx.clone(),
+                );
+                if update_view(
+                    &view_state,
+                    &config,
+                    &models,
+                    &points,
+                    signed_proofs_count,
+                    &identity,
+                    &last_budget,
+                    &live_swarm,
+                    seeder.is_some(),
+                    mirror_endpoint.as_deref(),
+                    panic_active,
+                    scanning,
+                ) {
+                    notify_ui();
+                }
+            }
+            _ = adaptive_tick.tick() => {
+                let since = Local::now().timestamp() - 45 * 86_400;
+                let overrides = store.load_override_events(since).unwrap_or_default();
+                let snap = collect_system_snapshot(&config, panic_active, 0, 0).await;
+                last_budget = evaluate_budget(&snap, &overrides);
+                apply_budget_to_seeder(&mut seeder, &last_budget, &mut last_sent_budget).await;
+
+                let has_active_seeds = models.iter().any(|m| m.seeding_enabled);
+                if !last_budget.is_paused() && has_active_seeds
+                    && let Some(ref mut s) = seeder
+                    && let Ok(SeederEvent::MetricsSnapshot {
+                        total_uploaded_bytes,
+                        current_upload_bps,
+                        active_torrents,
+                        ..
+                    }) = s.send_command(&SeederCommand::QueryMetrics).await
+                {
+                    let delta = total_uploaded_bytes.saturating_sub(last_uploaded_snapshot);
+                    last_uploaded_snapshot = total_uploaded_bytes;
+                    if delta > 0 {
+                        points.month_bytes_uploaded =
+                            points.month_bytes_uploaded.saturating_add(delta);
+                        points.total_bytes_uploaded =
+                            points.total_bytes_uploaded.saturating_add(delta);
+                        let _ = store.put_encrypted_json("local_points_state", &points);
+                    }
+                    live_swarm.current_upload_bps = current_upload_bps;
+                    live_swarm.total_connected_peers = active_torrents
+                        .iter()
+                        .map(|t| t.connected_peers)
+                        .sum();
+                    live_swarm.swarm_metrics = active_torrents
+                        .into_iter()
+                        .map(|t| (t.model_id.clone(), t))
+                        .collect();
+                } else {
+                    live_swarm.current_upload_bps = 0;
+                    live_swarm.total_connected_peers = 0;
+                }
+
+                if update_view(
+                    &view_state,
+                    &config,
+                    &models,
+                    &points,
+                    signed_proofs_count,
+                    &identity,
+                    &last_budget,
+                    &live_swarm,
+                    seeder.is_some(),
+                    mirror_endpoint.as_deref(),
+                    panic_active,
+                    scanning,
+                ) {
+                    notify_ui();
+                }
+            }
+            _ = proof_tick.tick() => {
+                if !panic_active && !last_budget.is_paused() {
+                    let samples: Vec<ModelEpochSample> = models
+                        .iter()
+                        .filter(|m| m.seeding_enabled && m.infohash.is_some())
+                        .map(|m| ModelEpochSample {
+                            infohash_canonical: m
+                                .infohash
+                                .map_or_else(String::new, |i| i.canonical_id()),
+                            bytes_uploaded: 0,
+                            night_bytes_uploaded: 0,
+                            lan_bytes_uploaded: 0,
+                            available_ms: 3_600_000,
+                            estimated_seeders: 1,
+                        })
+                        .collect();
+                    if !samples.is_empty() {
+                        let now = Local::now();
+                        let ym = (now.year() as u32) * 100 + now.month();
+                        let end = now.timestamp();
+                        if let Ok(signed) = finalize_epoch_and_sign(
+                            &mut points,
+                            &identity,
+                            end - 3600,
+                            end,
+                            ym,
+                            &samples,
+                            &[],
+                        ) {
+                            let _ = store.append_signed_proof(
+                                points.last_epoch_seq,
+                                end - 3600,
+                                end,
+                                &signed,
+                            );
+                            let _ = store.put_encrypted_json("local_points_state", &points);
+                            signed_proofs_count = signed_proofs_count.saturating_add(1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(handle) = ipc_server_task {
+        handle.abort();
+    }
+    if let Some(handle) = mirror_task {
+        handle.abort();
+    }
+    Ok(())
+}
+
+fn snapshot_from_state(
+    view_state: &Arc<Mutex<DaemonViewModel>>,
+    started_at: Instant,
+) -> DaemonSnapshot {
+    let vm = view_state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    vm.to_snapshot(started_at.elapsed().as_secs())
+}
+
+#[allow(clippy::unused_async)]
+async fn spawn_control_ipc_server(
+    paths: &AppPaths,
+    view_state: Arc<Mutex<DaemonViewModel>>,
+    action_tx: mpsc::Sender<ActionEnvelope>,
+    started_at: Instant,
+) -> Result<tokio::task::JoinHandle<()>> {
+    #[cfg(unix)]
+    {
+        let sock_path = default_daemon_socket_path(&paths.runtime_dir);
+        let listener = uncentral_ipc::unix_transport::bind_secure_socket(&sock_path)
+            .with_context(|| format!("binding daemon control socket {}", sock_path.display()))?;
+        let handle = tokio::spawn(async move {
+            loop {
+                match listener.accept().await {
+                    Ok((mut stream, _)) => {
+                        if let Err(err) =
+                            uncentral_ipc::unix_transport::verify_peer_same_uid(&stream)
+                        {
+                            warn!(error = %err, "rejected daemon IPC client with mismatched UID");
+                            continue;
+                        }
+                        let vs = Arc::clone(&view_state);
+                        let tx = action_tx.clone();
+                        tokio::spawn(async move {
+                            if let Ok(req) = read_frame::<_, DaemonRequest>(&mut stream).await {
+                                let resp = handle_daemon_request(req, &vs, &tx, started_at).await;
+                                let _ = write_frame(&mut stream, &resp).await;
+                            }
+                        });
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "daemon IPC accept error");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                }
+            }
+        });
+        Ok(handle)
+    }
+
+    #[cfg(not(unix))]
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let token = generate_session_token();
+        let token_hex = hex::encode(*token);
+        let ep_path = default_daemon_endpoint_path(&paths.runtime_dir);
+        std::fs::write(&ep_path, format!("{addr}\n{token_hex}\n"))?;
+        let handle = tokio::spawn(async move {
+            loop {
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    let vs = Arc::clone(&view_state);
+                    let tx = action_tx.clone();
+                    let expected = *token;
+                    tokio::spawn(async move {
+                        let Ok(auth) = read_frame::<_, serde_json::Value>(&mut stream).await else {
+                            return;
+                        };
+                        let ok = auth["token"]
+                            .as_str()
+                            .and_then(|s| hex::decode(s).ok())
+                            .is_some_and(|raw| uncentral_crypto::ct_eq_token(&raw, &expected));
+                        if !ok {
+                            let _ = write_frame(
+                                &mut stream,
+                                &DaemonResponse::Error {
+                                    message: String::from("unauthorized"),
+                                },
+                            )
+                            .await;
+                            return;
+                        }
+                        if let Ok(req) = read_frame::<_, DaemonRequest>(&mut stream).await {
+                            let resp = handle_daemon_request(req, &vs, &tx, started_at).await;
+                            let _ = write_frame(&mut stream, &resp).await;
+                        }
+                    });
+                }
+            }
+        });
+        Ok(handle)
+    }
+}
+
+async fn handle_daemon_request(
+    req: DaemonRequest,
+    view_state: &Arc<Mutex<DaemonViewModel>>,
+    action_tx: &mpsc::Sender<ActionEnvelope>,
+    started_at: Instant,
+) -> DaemonResponse {
+    match req {
+        DaemonRequest::Ping => DaemonResponse::Pong {
+            pid: std::process::id(),
+            uptime_secs: started_at.elapsed().as_secs(),
+        },
+        DaemonRequest::GetSnapshot => DaemonResponse::Snapshot {
+            snapshot: Box::new(snapshot_from_state(view_state, started_at)),
+        },
+        DaemonRequest::SetSharing { enabled } => {
+            dispatch_action(action_tx, ControlAction::SetSharing(enabled)).await
+        }
+        DaemonRequest::SetStrength { strength } => {
+            dispatch_action(action_tx, ControlAction::SetStrength(strength)).await
+        }
+        DaemonRequest::SetStealth {
+            enabled,
+            socks5_proxy,
+        } => {
+            dispatch_action(
+                action_tx,
+                ControlAction::SetStealth {
+                    enabled,
+                    socks5_proxy,
+                },
+            )
+            .await
+        }
+        DaemonRequest::SetModelSeeding {
+            model_query,
+            enabled,
+        } => {
+            dispatch_action(
+                action_tx,
+                ControlAction::SetModelSeeding {
+                    model_query,
+                    enabled,
+                },
+            )
+            .await
+        }
+        DaemonRequest::StartDownload {
+            repo_id,
+            rev,
+            is_dataset,
+            magnet,
+        } => {
+            dispatch_action(
+                action_tx,
+                ControlAction::StartDownload {
+                    repo_id,
+                    rev,
+                    is_dataset,
+                    magnet,
+                },
+            )
+            .await
+        }
+        DaemonRequest::RescanNow => dispatch_action(action_tx, ControlAction::RescanNow).await,
+        DaemonRequest::PanicStop { rotate_identity } => {
+            dispatch_action(
+                action_tx,
+                ControlAction::PanicStop {
+                    rotate_identity: Some(rotate_identity),
+                },
+            )
+            .await
+        }
+        DaemonRequest::Shutdown => dispatch_action(action_tx, ControlAction::Shutdown).await,
+    }
+}
+
+async fn dispatch_action(
+    action_tx: &mpsc::Sender<ActionEnvelope>,
+    action: ControlAction,
+) -> DaemonResponse {
+    let (reply_tx, reply_rx) = oneshot::channel();
+    if action_tx
+        .send(ActionEnvelope {
+            action,
+            reply: Some(reply_tx),
+        })
+        .await
+        .is_err()
+    {
+        return DaemonResponse::Error {
+            message: String::from("daemon control plane is shutting down"),
+        };
+    }
+    match tokio::time::timeout(Duration::from_secs(8), reply_rx).await {
+        Ok(Ok(resp)) => resp,
+        Ok(Err(_)) => DaemonResponse::Error {
+            message: String::from("daemon closed before replying"),
+        },
+        Err(_) => DaemonResponse::Error {
+            message: String::from("timed out waiting for daemon action"),
+        },
+    }
+}
+
+fn resolve_model_index(models: &[DetectedModel], query: &str) -> Result<usize, String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Err(String::from("model query cannot be empty"));
+    }
+    // 1. Exact ID match
+    if let Some(idx) = models.iter().position(|m| m.id == trimmed) {
+        return Ok(idx);
+    }
+    // 2. Exact repo_id or display_name match (case-insensitive)
+    let lower = trimmed.to_ascii_lowercase();
+    let exact: Vec<usize> = models
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| {
+            m.display_name.to_ascii_lowercase() == lower
+                || m.hf_repo_id
+                    .as_deref()
+                    .is_some_and(|r| r.to_ascii_lowercase() == lower)
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if exact.len() == 1 {
+        return Ok(exact[0]);
+    }
+    // 3. Substring match across id / display_name / repo_id
+    let partial: Vec<usize> = models
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| {
+            m.id.to_ascii_lowercase().contains(&lower)
+                || m.display_name.to_ascii_lowercase().contains(&lower)
+                || m.hf_repo_id
+                    .as_deref()
+                    .is_some_and(|r| r.to_ascii_lowercase().contains(&lower))
+        })
+        .map(|(i, _)| i)
+        .collect();
+    match partial.len() {
+        1 => Ok(partial[0]),
+        0 => Err(format!(
+            "no detected model matching '{trimmed}' (run `uncentral-ctl models` to list IDs)"
+        )),
+        _ => {
+            let names: Vec<&str> = partial
+                .iter()
+                .take(5)
+                .map(|&i| models[i].id.as_str())
+                .collect();
+            Err(format!(
+                "ambiguous model query '{trimmed}' matched {} models: {}",
+                partial.len(),
+                names.join(", ")
+            ))
+        }
+    }
+}
+
+enum IndexUpdate {
+    Discovered(Vec<DetectedModel>),
+    ModelReady(Box<DetectedModel>, Option<Box<SynthesizedTorrent>>),
+    Finished,
+}
+
+struct DownloadUpdate {
+    id: String,
+    status: String,
+    source: String,
+    message: String,
+}
+
+#[derive(Default)]
+struct LiveSwarmState {
+    current_upload_bps: u64,
+    total_connected_peers: u32,
+    swarm_metrics: HashMap<String, TorrentSwarmMetric>,
+    active_downloads: Vec<DaemonDownloadJob>,
+}
+
+async fn remove_seed_from_seeder(model_id: &str, seeder: &mut Option<ManagedSeeder>) {
+    if let Some(s) = seeder.as_mut() {
+        let _ = s
+            .send_command(&SeederCommand::RemoveSeed {
+                model_id: model_id.to_owned(),
+            })
+            .await;
+    }
+}
+
+fn reseed_enabled_models(
+    models: &[DetectedModel],
+    db_path: &std::path::Path,
+    master_key: &uncentral_crypto::MasterKey,
+    tx: &mpsc::Sender<IndexUpdate>,
+) {
+    for m in models {
+        if m.seeding_enabled && !m.verification.is_corrupted() {
+            spawn_single_model_index(
+                m.clone(),
+                db_path.to_path_buf(),
+                master_key.clone(),
+                tx.clone(),
+            );
+        }
+    }
+}
+
+fn spawn_single_model_index(
+    mut model: DetectedModel,
+    db_path: PathBuf,
+    master_key: uncentral_crypto::MasterKey,
+    tx: mpsc::Sender<IndexUpdate>,
+) {
+    tokio::spawn(async move {
+        let res = tokio::task::spawn_blocking(move || {
+            let store_opt = master_key
+                .derive_db_key()
+                .ok()
+                .zip(master_key.derive_identity_wrap_key().ok())
+                .and_then(|(dek, wrap)| EncryptedStore::open(&db_path, dek, wrap).ok());
+            if model.infohash.is_none() {
+                let concurrency = detect_hash_concurrency_for_path(&model.root_path);
+                if let Err(err) = hash_and_verify_model(&mut model, store_opt.as_ref(), concurrency)
+                {
+                    warn!(model = %model.display_name, error = %err, "hashing failed");
+                    return (model, None);
+                }
+            }
+            let synth = synthesize_hybrid_torrent(&model, store_opt.as_ref()).ok();
+            (model, synth)
+        })
+        .await;
+        if let Ok((ready_model, synth)) = res {
+            let _ = tx
+                .send(IndexUpdate::ModelReady(
+                    Box::new(ready_model),
+                    synth.map(Box::new),
+                ))
+                .await;
+        }
+    });
+}
+
+fn persist_stealth_mode(
+    entering_stealth: bool,
+    socks5_proxy: Option<String>,
+    config: &mut AppConfig,
+    store: &EncryptedStore,
+    lan_beacon: &mut Option<LanCatalogBeacon>,
+) {
+    config.network_mode = if entering_stealth {
+        let mut sc = match &config.network_mode {
+            NetworkMode::Stealth(existing) => existing.clone(),
+            NetworkMode::Everyday => StealthConfig::default(),
+        };
+        if let Some(proxy) = socks5_proxy {
+            sc.socks5_proxy = Some(proxy);
+        }
+        NetworkMode::Stealth(sc)
+    } else {
+        NetworkMode::Everyday
+    };
+    let _ = store.save_config(config);
+    if entering_stealth && let Some(beacon) = lan_beacon.take() {
+        beacon.shutdown();
+    }
+}
+
+async fn sync_network_mode_to_seeder(mode: &NetworkMode, seeder: &mut Option<ManagedSeeder>) {
+    if let Some(s) = seeder.as_mut() {
+        let _ = s
+            .send_command(&SeederCommand::SetNetworkMode { mode: mode.clone() })
+            .await;
+    }
+}
+
+fn spawn_background_scan(
+    roots: ScanRoots,
+    db_path: PathBuf,
+    master_key: uncentral_crypto::MasterKey,
+    config: AppConfig,
+    tx: mpsc::Sender<IndexUpdate>,
+) {
+    tokio::spawn(async move {
+        let discovered = scan_all_async(roots).await;
+        if tx
+            .send(IndexUpdate::Discovered(discovered.clone()))
+            .await
+            .is_err()
+        {
+            return;
+        }
+
+        for mut m in discovered {
+            if let (Some(repo), Some(rev)) = (m.hf_repo_id.as_deref(), m.hf_revision.as_deref()) {
+                let map = fetch_hf_official_sha256_map_for_kind(
+                    repo,
+                    rev,
+                    m.is_dataset(),
+                    &config.network_mode,
+                )
+                .await;
+                apply_official_sha256_map(&mut m, &map);
+            }
+
+            let db_p = db_path.clone();
+            let mk = master_key.clone();
+            let hashed = tokio::task::spawn_blocking(move || {
+                let store_opt = mk
+                    .derive_db_key()
+                    .ok()
+                    .zip(mk.derive_identity_wrap_key().ok())
+                    .and_then(|(dek, wrap)| EncryptedStore::open(&db_p, dek, wrap).ok());
+                let concurrency = detect_hash_concurrency_for_path(&m.root_path);
+                if let Err(err) = hash_and_verify_model(&mut m, store_opt.as_ref(), concurrency) {
+                    warn!(model = %m.display_name, error = %err, "hashing failed");
+                    return (m, None);
+                }
+                let synth = synthesize_hybrid_torrent(&m, store_opt.as_ref()).ok();
+                (m, synth)
+            })
+            .await;
+
+            if let Ok((ready_model, synth)) = hashed
+                && tx
+                    .send(IndexUpdate::ModelReady(
+                        Box::new(ready_model),
+                        synth.map(Box::new),
+                    ))
+                    .await
+                    .is_err()
+            {
+                return;
+            }
+        }
+
+        let _ = tx.send(IndexUpdate::Finished).await;
+    });
+}
+
+async fn apply_budget_to_seeder(
+    seeder: &mut Option<ManagedSeeder>,
+    budget: &SeedingBudget,
+    last_sent: &mut Option<SeedingBudget>,
+) {
+    let Some(s) = seeder.as_mut() else {
+        *last_sent = None;
+        return;
+    };
+    if last_sent.as_ref() == Some(budget) {
+        return;
+    }
+    if s.send_command(&SeederCommand::ApplyBudget {
+        paused: budget.is_paused(),
+        max_upload_bps: budget.max_upload_bps,
+        max_connections: budget.max_connections,
+        super_seed_rare: budget.enable_super_seeding_rare,
+    })
+    .await
+    .is_ok()
+    {
+        *last_sent = Some(budget.clone());
+    }
+}
+
+fn record_manual_override(store: &EncryptedStore, action: OverrideAction) {
+    let now = Local::now();
+    let ev = OverrideEvent {
+        timestamp_unix: now.timestamp(),
+        hour_bucket_2h: ((now.hour() as u8) / 2) % 12,
+        is_weekday: now.weekday().num_days_from_monday() < 5,
+        on_battery: false,
+        action,
+    };
+    let _ = store.record_override_event(&ev);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_view(
+    view_state: &Arc<Mutex<DaemonViewModel>>,
+    config: &AppConfig,
+    models: &[DetectedModel],
+    points: &LocalPointsState,
+    signed_proofs_count: u64,
+    identity: &LocalIdentity,
+    budget: &SeedingBudget,
+    live_swarm: &LiveSwarmState,
+    seeder_running: bool,
+    mirror_endpoint: Option<&str>,
+    panic_active: bool,
+    scanning: bool,
+) -> bool {
+    let active_count = models.iter().filter(|m| m.seeding_enabled).count();
+    let state = if panic_active {
+        DaemonState::Alert
+    } else if matches!(config.network_mode, NetworkMode::Stealth(_)) {
+        DaemonState::Stealth
+    } else if budget.is_paused() {
+        DaemonState::Paused
+    } else if active_count > 0
+        && matches!(
+            budget.state,
+            AdaptiveState::Active | AdaptiveState::Boosted | AdaptiveState::Throttled
+        )
+    {
+        DaemonState::Seeding
+    } else {
+        DaemonState::Idle
+    };
+
+    let shared_str = format_bytes_human(points.month_bytes_uploaded);
+    let headline = if panic_active {
+        String::from("Uncentral · Stopped (Panic mode)")
+    } else if scanning && models.is_empty() {
+        String::from("Uncentral · Scanning local models…")
+    } else if active_count == 0 {
+        format!(
+            "Uncentral · {} models found · {shared_str} this month",
+            models.len()
+        )
+    } else {
+        format!("Uncentral · Sharing {active_count} models · {shared_str} this month")
+    };
+
+    let pts = points.total_points_milli / 1000;
+    let points_line = format!(
+        "{pts} pts · {}-day streak · {} badges (Anonymous)",
+        points.streak_days,
+        points.badges.len()
+    );
+
+    let mut vm = view_state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let next = DaemonViewModel {
+        pid: vm.pid,
+        started_unix: vm.started_unix,
+        state,
+        headline,
+        adaptive_reason: budget.user_facing_reason.clone(),
+        points_line,
+        identity_fingerprint: identity.anonymous_fingerprint(),
+        points_total: pts,
+        streak_days: points.streak_days,
+        badges_count: points.badges.len() as u32,
+        signed_proofs_count,
+        month_bytes_uploaded: points.month_bytes_uploaded,
+        total_bytes_uploaded: points.total_bytes_uploaded,
+        current_upload_bps: live_swarm.current_upload_bps,
+        max_upload_bps: budget.max_upload_bps,
+        total_connected_peers: live_swarm.total_connected_peers,
+        seeder_running,
+        mirror_endpoint: mirror_endpoint.map(ToOwned::to_owned),
+        scanning,
+        config: config.clone(),
+        models: models.to_vec(),
+        swarm_metrics: live_swarm.swarm_metrics.clone(),
+        active_downloads: live_swarm.active_downloads.clone(),
+        panic_active,
+    };
+
+    if *vm == next {
+        return false;
+    }
+    *vm = next;
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uncentral_core::LicensePolicy;
+
+    fn sample_model(id: &str, name: &str, repo: Option<&str>) -> DetectedModel {
+        DetectedModel {
+            id: id.to_owned(),
+            display_name: name.to_owned(),
+            hf_repo_id: repo.map(ToOwned::to_owned),
+            hf_revision: Some(String::from("main")),
+            architecture: None,
+            ecosystem: ModelEcosystem::HuggingFace,
+            root_path: PathBuf::from("/tmp/model"),
+            files: Vec::new(),
+            total_bytes: 1024,
+            license: LicensePolicy::AutoSeedPermissive {
+                spdx_id: String::from("Apache-2.0"),
+            },
+            verification: VerificationStatus::Pending,
+            infohash: None,
+            web_seed_url: None,
+            seeding_enabled: true,
+        }
+    }
+
+    #[test]
+    fn resolve_model_index_supports_exact_repo_and_unique_substring() {
+        let models = vec![
+            sample_model(
+                "hf:Qwen/Qwen2.5-7B-Instruct@main",
+                "Qwen2.5-7B-Instruct",
+                Some("Qwen/Qwen2.5-7B-Instruct"),
+            ),
+            sample_model(
+                "hf:meta-llama/Llama-3.1-8B@main",
+                "Llama-3.1-8B",
+                Some("meta-llama/Llama-3.1-8B"),
+            ),
+        ];
+
+        assert_eq!(
+            resolve_model_index(&models, "hf:Qwen/Qwen2.5-7B-Instruct@main"),
+            Ok(0)
+        );
+        assert_eq!(
+            resolve_model_index(&models, "Qwen/Qwen2.5-7B-Instruct"),
+            Ok(0)
+        );
+        assert_eq!(resolve_model_index(&models, "llama-3.1"), Ok(1));
+        assert!(resolve_model_index(&models, "nonexistent").is_err());
+        assert!(resolve_model_index(&models, "hf:").is_err());
+    }
+
+    #[tokio::test]
+    async fn headless_daemon_ipc_lifecycle_roundtrip() {
+        struct EnvReset;
+        impl Drop for EnvReset {
+            fn drop(&mut self) {
+                // SAFETY: restore env override even if test panics.
+                unsafe {
+                    std::env::remove_var("UNCENTRAL_HOME");
+                }
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let cache_dir = tmp.path().join("cache");
+        let runtime_dir = tmp.path().join("run");
+        let paths = AppPaths {
+            db_path: data_dir.join("uncentral.db"),
+            staging_dir: cache_dir.join("staging"),
+            data_dir,
+            cache_dir,
+            runtime_dir,
+        };
+        paths.ensure_dirs().unwrap();
+
+        let view_state = Arc::new(Mutex::new(DaemonViewModel::default()));
+        let (action_tx, action_rx) = mpsc::channel::<ActionEnvelope>(32);
+
+        // Temporarily point UNCENTRAL_HOME to the isolated tempdir for this test
+        // SAFETY: single integration test process setting isolated paths before spawning daemon.
+        unsafe {
+            std::env::set_var("UNCENTRAL_HOME", tmp.path());
+        }
+        let _env_guard = EnvReset;
+
+        let opts = DaemonOptions {
+            disable_seeder: true,
+            enable_control_ipc: true,
+            ..Default::default()
+        };
+
+        let daemon_handle = tokio::spawn(run_control_plane(
+            opts,
+            action_tx,
+            action_rx,
+            view_state,
+            || {},
+        ));
+
+        let (pid, _) = client::wait_for_daemon_ready(&paths, Duration::from_secs(5))
+            .await
+            .expect("daemon IPC should become ready");
+        assert_eq!(pid, std::process::id());
+
+        // Fetch snapshot
+        let resp = client::send_daemon_request(&paths, &DaemonRequest::GetSnapshot)
+            .await
+            .unwrap();
+        let DaemonResponse::Snapshot { snapshot } = resp else {
+            panic!("expected Snapshot, got {resp:?}");
+        };
+        assert_eq!(snapshot.pid, std::process::id());
+        assert_ne!(snapshot.identity_fingerprint, "");
+
+        // Pause sharing live
+        let resp =
+            client::send_daemon_request(&paths, &DaemonRequest::SetSharing { enabled: false })
+                .await
+                .unwrap();
+        let DaemonResponse::Ack {
+            snapshot: Some(s), ..
+        } = resp
+        else {
+            panic!("expected Ack with snapshot, got {resp:?}");
+        };
+        assert!(!s.sharing_enabled);
+
+        // Change strength live
+        let resp = client::send_daemon_request(
+            &paths,
+            &DaemonRequest::SetStrength {
+                strength: SeedingStrength::Helpful,
+            },
+        )
+        .await
+        .unwrap();
+        let DaemonResponse::Ack {
+            snapshot: Some(s), ..
+        } = resp
+        else {
+            panic!("expected Ack with snapshot, got {resp:?}");
+        };
+        assert_eq!(s.strength, SeedingStrength::Helpful);
+
+        // Toggle Stealth mode live
+        let resp = client::send_daemon_request(
+            &paths,
+            &DaemonRequest::SetStealth {
+                enabled: true,
+                socks5_proxy: Some(String::from("127.0.0.1:9050")),
+            },
+        )
+        .await
+        .unwrap();
+        let DaemonResponse::Ack {
+            snapshot: Some(s), ..
+        } = resp
+        else {
+            panic!("expected Ack with snapshot, got {resp:?}");
+        };
+        assert!(s.stealth_mode);
+        assert_eq!(s.socks5_proxy.as_deref(), Some("127.0.0.1:9050"));
+
+        // PanicStop wipes transient daemon.log cleanly
+        let log_file = paths.cache_dir.join("daemon.log");
+        std::fs::write(&log_file, "transient log line\n").unwrap();
+        let resp = client::send_daemon_request(
+            &paths,
+            &DaemonRequest::PanicStop {
+                rotate_identity: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(resp, DaemonResponse::Ack { .. }));
+        assert!(
+            !log_file.exists(),
+            "PanicStop must wipe transient daemon.log"
+        );
+
+        // Graceful shutdown via IPC
+        let resp = client::send_daemon_request(&paths, &DaemonRequest::Shutdown)
+            .await
+            .unwrap();
+        assert!(matches!(resp, DaemonResponse::Ack { .. }));
+
+        daemon_handle.await.unwrap().unwrap();
+        assert!(client::wait_for_daemon_stopped(&paths, Duration::from_secs(3)).await);
+        assert!(!default_daemon_socket_path(&paths.runtime_dir).exists());
+        assert!(!default_daemon_pid_path(&paths.runtime_dir).exists());
+    }
+}

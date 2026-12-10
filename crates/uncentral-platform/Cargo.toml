@@ -8,6 +8,10 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+os-keyring = ["dep:keyring"]
+
 [dependencies]
 uncentral-core = { workspace = true }
 uncentral-crypto = { workspace = true }
@@ -22,13 +26,13 @@ tokio = { workspace = true }
 zeroize = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-keyring = { workspace = true, features = ["apple-native"] }
+keyring = { workspace = true, features = ["apple-native"], optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-keyring = { workspace = true, features = ["windows-native"] }
+keyring = { workspace = true, features = ["windows-native"], optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-keyring = { workspace = true, features = ["sync-secret-service", "crypto-rust"] }
+keyring = { workspace = true, features = ["sync-secret-service", "crypto-rust"], optional = true }
 libc = { workspace = true }
 
 [dev-dependencies]
