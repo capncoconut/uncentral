@@ -226,7 +226,13 @@ async fn handle_http_connection(stream: TcpStream, ctx: Arc<MirrorContext>) -> R
     }
     let parts: Vec<&str> = request_line.split_whitespace().collect();
     if parts.len() < 2 {
-        return write_json_response(reader.get_mut(), 400, &json!({"error": "bad request"})).await;
+        return write_json_response(
+            reader.get_mut(),
+            400,
+            &json!({"error": "bad request"}),
+            false,
+        )
+        .await;
     }
     let method = parts[0];
     let target = parts[1];
@@ -248,18 +254,25 @@ async fn handle_http_connection(stream: TcpStream, ctx: Arc<MirrorContext>) -> R
     }
 
     let stream = reader.get_mut();
-    if method != "GET" && method != "HEAD" {
+    let head_only = method == "HEAD";
+    if method != "GET" && !head_only {
         return write_json_response(
             stream,
             405,
             &json!({"error": "method not allowed; Uncentral HF_ENDPOINT mirror is read-only"}),
+            false,
         )
         .await;
     }
 
     let Some(route) = parse_mirror_route(target) else {
-        return write_json_response(stream, 404, &json!({"error": "unsupported HF Hub route"}))
-            .await;
+        return write_json_response(
+            stream,
+            404,
+            &json!({"error": "unsupported HF Hub route"}),
+            head_only,
+        )
+        .await;
     };
 
     match route {
@@ -271,7 +284,7 @@ async fn handle_http_connection(stream: TcpStream, ctx: Arc<MirrorContext>) -> R
                 "offline_p2p_only": ctx.config.offline_p2p_only,
                 "local_assets": local.len(),
             });
-            write_json_response(stream, 200, &body).await
+            write_json_response(stream, 200, &body, head_only).await
         }
         MirrorRoute::ApiRepo {
             is_dataset,
@@ -285,6 +298,7 @@ async fn handle_http_connection(stream: TcpStream, ctx: Arc<MirrorContext>) -> R
                     stream,
                     404,
                     &json!({"error": format!("repository '{repo_id}' not found locally or in P2P swarm")}),
+                    head_only,
                 )
                 .await;
             };
@@ -307,7 +321,7 @@ async fn handle_http_connection(stream: TcpStream, ctx: Arc<MirrorContext>) -> R
                 "siblings": siblings,
                 "uncentral_source": source,
             });
-            write_json_response(stream, 200, &body).await
+            write_json_response(stream, 200, &body, head_only).await
         }
         MirrorRoute::ApiTree {
             is_dataset,
@@ -317,8 +331,13 @@ async fn handle_http_connection(stream: TcpStream, ctx: Arc<MirrorContext>) -> R
             let Some((model, _source)) =
                 resolve_or_fetch_asset(&ctx, &repo_id, &rev, is_dataset).await
             else {
-                return write_json_response(stream, 404, &json!({"error": "repository not found"}))
-                    .await;
+                return write_json_response(
+                    stream,
+                    404,
+                    &json!({"error": "repository not found"}),
+                    head_only,
+                )
+                .await;
             };
             let entries: Vec<serde_json::Value> = model
                 .files
@@ -335,7 +354,7 @@ async fn handle_http_connection(stream: TcpStream, ctx: Arc<MirrorContext>) -> R
                     obj
                 })
                 .collect();
-            write_json_response(stream, 200, &serde_json::Value::Array(entries)).await
+            write_json_response(stream, 200, &serde_json::Value::Array(entries), head_only).await
         }
         MirrorRoute::ResolveFile {
             is_dataset,
@@ -346,14 +365,20 @@ async fn handle_http_connection(stream: TcpStream, ctx: Arc<MirrorContext>) -> R
             let Some((model, source)) =
                 resolve_or_fetch_asset(&ctx, &repo_id, &rev, is_dataset).await
             else {
-                return write_json_response(stream, 404, &json!({"error": "repository not found"}))
-                    .await;
+                return write_json_response(
+                    stream,
+                    404,
+                    &json!({"error": "repository not found"}),
+                    head_only,
+                )
+                .await;
             };
             let Some(file_entry) = model.files.iter().find(|f| f.relative_path == rel_path) else {
                 return write_json_response(
                     stream,
                     404,
                     &json!({"error": format!("file '{rel_path}' not found in '{repo_id}'")}),
+                    head_only,
                 )
                 .await;
             };
@@ -367,7 +392,7 @@ async fn handle_http_connection(stream: TcpStream, ctx: Arc<MirrorContext>) -> R
             serve_local_file(
                 stream,
                 &file_entry.disk_path,
-                method == "HEAD",
+                head_only,
                 range_header.as_deref(),
                 commit,
                 etag,
@@ -457,10 +482,21 @@ async fn serve_local_file(
     let mut file = tokio::fs::File::open(disk_path).await?;
     let total_len = file.metadata().await?.len();
 
-    let (status_line, start, end) = if let Some(rh) = range_header
-        && let Some((s, e)) = parse_byte_range(rh, total_len)
-    {
-        ("HTTP/1.1 206 Partial Content", s, e)
+    let (status_line, start, end) = if let Some(rh) = range_header {
+        if let Some((s, e)) = parse_byte_range(rh, total_len) {
+            ("HTTP/1.1 206 Partial Content", s, e)
+        } else {
+            // RFC 9110 §14.1.2: unsatisfiable Range MUST return 416 with `Content-Range: bytes */<len>`.
+            let header = format!(
+                "HTTP/1.1 416 Range Not Satisfiable\r\n\
+                 Content-Range: bytes */{total_len}\r\n\
+                 Content-Length: 0\r\n\
+                 Connection: close\r\n\r\n"
+            );
+            stream.write_all(header.as_bytes()).await?;
+            stream.flush().await?;
+            return Ok(());
+        }
     } else if total_len == 0 {
         ("HTTP/1.1 200 OK", 0, 0)
     } else {
@@ -509,6 +545,7 @@ async fn write_json_response(
     stream: &mut TcpStream,
     status: u16,
     body: &serde_json::Value,
+    head_only: bool,
 ) -> Result<()> {
     let reason = match status {
         200 => "OK",
@@ -526,7 +563,9 @@ async fn write_json_response(
         bytes.len()
     );
     stream.write_all(header.as_bytes()).await?;
-    stream.write_all(&bytes).await?;
+    if !head_only {
+        stream.write_all(&bytes).await?;
+    }
     stream.flush().await?;
     Ok(())
 }

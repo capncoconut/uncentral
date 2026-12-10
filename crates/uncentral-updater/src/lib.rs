@@ -242,16 +242,22 @@ pub const fn current_platform_tag() -> &'static str {
     }
 }
 
-fn validate_update_url(url: &str) -> Result<(), UpdateError> {
-    let trimmed = url.trim();
-    if trimmed.starts_with("https://")
-        || trimmed.starts_with("http://127.0.0.1")
-        || trimmed.starts_with("http://localhost")
-        || trimmed.starts_with("http://[::1]")
-    {
-        Ok(())
-    } else {
-        Err(UpdateError::UnsafeUrl(trimmed.to_owned()))
+fn validate_update_url(raw: &str) -> Result<(), UpdateError> {
+    let trimmed = raw.trim();
+    let parsed =
+        url::Url::parse(trimmed).map_err(|_| UpdateError::UnsafeUrl(trimmed.to_owned()))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(UpdateError::UnsafeUrl(trimmed.to_owned()));
+    }
+    match parsed.scheme() {
+        "https" if parsed.host().is_some() => Ok(()),
+        "http" => match parsed.host() {
+            Some(url::Host::Domain(d)) if d.eq_ignore_ascii_case("localhost") => Ok(()),
+            Some(url::Host::Ipv4(ip)) if ip.is_loopback() => Ok(()),
+            Some(url::Host::Ipv6(ip)) if ip.is_loopback() => Ok(()),
+            _ => Err(UpdateError::UnsafeUrl(trimmed.to_owned())),
+        },
+        _ => Err(UpdateError::UnsafeUrl(trimmed.to_owned())),
     }
 }
 

@@ -82,6 +82,8 @@ pub struct LocalPointsState {
     pub night_bytes_uploaded: u64,
     pub lan_bytes_uploaded: u64,
     pub rare_model_days: u32,
+    #[serde(default)]
+    pub last_rare_day_bucket: i64,
     pub streak_days: u32,
     pub last_active_day_unix: i64,
     pub last_epoch_seq: u64,
@@ -175,10 +177,18 @@ pub fn finalize_epoch_and_sign(
     }
 
     if had_rare {
-        state.rare_model_days = state.rare_model_days.saturating_add(1);
+        let day_bucket = period_end_unix.div_euclid(86_400);
+        if state.rare_model_days == 0 || day_bucket > state.last_rare_day_bucket {
+            state.rare_model_days = state.rare_model_days.saturating_add(1);
+            state.last_rare_day_bucket = day_bucket;
+        }
     }
 
-    let unique_models = samples.len();
+    let unique_model_ids: BTreeSet<&str> = samples
+        .iter()
+        .map(|s| s.infohash_canonical.as_str())
+        .collect();
+    let unique_models = unique_model_ids.len();
     let final_points =
         raw_points * diversity_multiplier(unique_models) * streak_multiplier(state.streak_days);
     let points_milli = (final_points * 1000.0).round().max(0.0) as u64;
@@ -209,16 +219,20 @@ pub fn finalize_epoch_and_sign(
         state.badges.insert(Badge::LanHero);
     }
 
-    // Verify optional peer-witnessed micro-receipts
+    // Verify and deduplicate optional peer-witnessed micro-receipts
     let mut attested_bytes = 0u64;
     let mut witness_leaves = Vec::new();
+    let mut seen_receipts: BTreeSet<[u8; 32]> = BTreeSet::new();
     for receipt in peer_receipts {
         if receipt.verify().is_ok() {
-            attested_bytes = attested_bytes.saturating_add(receipt.bytes_received);
             let mut h = blake3::Hasher::new();
             h.update(&receipt.downloader_pubkey);
             h.update(&receipt.signature_ed25519);
-            witness_leaves.push(*h.finalize().as_bytes());
+            let leaf = *h.finalize().as_bytes();
+            if seen_receipts.insert(leaf) {
+                attested_bytes = attested_bytes.saturating_add(receipt.bytes_received);
+                witness_leaves.push(leaf);
+            }
         }
     }
 

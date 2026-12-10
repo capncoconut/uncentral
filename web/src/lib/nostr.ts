@@ -25,11 +25,22 @@ const PERMISSIVE_LICENSES = new Set([
   "apache-2.0",
   "bsd-2-clause",
   "bsd-3-clause",
+  "bsd-3-clause-clear",
   "isc",
   "cc0-1.0",
   "cc-by-4.0",
+  "cc-by-3.0",
+  "cc-by-sa-4.0",
   "unlicense",
+  "0bsd",
+  "zlib",
   "mpl-2.0",
+  "wtfpl",
+  "bsl-1.0",
+  "cdla-permissive-2.0",
+  "cdla-permissive-1.0",
+  "odc-by-1.0",
+  "pddl-1.0",
 ]);
 
 export function isPermissiveLicense(raw: string): boolean {
@@ -51,16 +62,42 @@ function getTag(tags: string[][], key: string): string | undefined {
   return row?.[1];
 }
 
+function parseSafeSizeBytes(raw: string | undefined): number {
+  if (!raw) return 0;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return 0;
+  const parsed = Number(trimmed);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : 0;
+}
+
+function parseSafeWebSeedUrl(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || /\s/.test(trimmed)) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    if (
+      parsed.protocol !== "https:" ||
+      !parsed.hostname ||
+      parsed.username !== "" ||
+      parsed.password !== ""
+    ) {
+      return undefined;
+    }
+    return parsed.toString();
+  } catch {
+    return undefined;
+  }
+}
+
 export function parseNip94Event(ev: RawNostrEvent): CatalogModel | null {
   if (ev.kind !== 1063) return null;
   const magnetUri = getTag(ev.tags, "magnet");
   if (!magnetUri || !magnetUri.startsWith("magnet:?xt=urn:bt")) return null;
 
-  const sizeRaw = getTag(ev.tags, "size");
-  const sizeBytes = sizeRaw ? Number.parseInt(sizeRaw, 10) || 0 : 0;
+  const sizeBytes = parseSafeSizeBytes(getTag(ev.tags, "size"));
   const license = getTag(ev.tags, "license") ?? "Unspecified";
-  const rawUrl = getTag(ev.tags, "url")?.trim();
-  const webSeedUrl = rawUrl && rawUrl.startsWith("https://") ? rawUrl : undefined;
+  const webSeedUrl = parseSafeWebSeedUrl(getTag(ev.tags, "url"));
 
   return {
     id: ev.id,
@@ -143,8 +180,9 @@ export function subscribeCatalog(
 }
 
 export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
   if (bytes >= 1e12) return `${(bytes / 1e12).toFixed(2)} TB`;
   if (bytes >= 1e9) return `${(bytes / 1e9).toFixed(1)} GB`;
   if (bytes >= 1e6) return `${(bytes / 1e6).toFixed(1)} MB`;
-  return `${bytes} B`;
+  return `${Math.floor(bytes)} B`;
 }

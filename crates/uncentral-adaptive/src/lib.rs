@@ -188,11 +188,13 @@ pub fn evaluate_budget(snap: &SystemSnapshot, overrides: &[OverrideEvent]) -> Se
         SeedingStrength::Helpful => (65, 95, 100, 120),
     };
 
+    let pct_of = |pct: u64| -> u64 { ((u128::from(uplink) * u128::from(pct)) / 100) as u64 };
+
     // 2. Soft yielding (foreground gaming/streaming/downloading, battery, thermal, learned quiet window)
     if snap.fullscreen_or_game_active {
         return SeedingBudget {
             state: AdaptiveState::Throttled,
-            max_upload_bps: ((uplink * 5) / 100).max(64_000),
+            max_upload_bps: pct_of(5).max(64_000),
             max_connections: 12,
             disk_io_priority: IoPriority::Idle,
             enable_super_seeding_rare: true,
@@ -200,12 +202,12 @@ pub fn evaluate_budget(snap: &SystemSnapshot, overrides: &[OverrideEvent]) -> Se
         };
     }
 
-    let foreground_busy =
-        snap.non_seeder_nic_bps * 4 > uplink || snap.rtt_delta_ms >= RTT_SPIKE_YIELD_MS;
+    let foreground_busy = snap.non_seeder_nic_bps.saturating_mul(4) > uplink
+        || snap.rtt_delta_ms >= RTT_SPIKE_YIELD_MS;
     if foreground_busy {
         return SeedingBudget {
             state: AdaptiveState::Throttled,
-            max_upload_bps: ((uplink * 10) / 100).max(128_000),
+            max_upload_bps: pct_of(10).max(128_000),
             max_connections: 20,
             disk_io_priority: IoPriority::Low,
             enable_super_seeding_rare: true,
@@ -216,8 +218,8 @@ pub fn evaluate_budget(snap: &SystemSnapshot, overrides: &[OverrideEvent]) -> Se
     if snap.power_source == PowerSource::Battery {
         let cap = match snap.strength {
             SeedingStrength::Gentle => 0,
-            SeedingStrength::Balanced => ((uplink * 12) / 100).min(512 * 1024),
-            SeedingStrength::Helpful => ((uplink * 25) / 100).min(2 * 1024 * 1024),
+            SeedingStrength::Balanced => pct_of(12).min(512 * 1024),
+            SeedingStrength::Helpful => pct_of(25).min(2 * 1024 * 1024),
         };
         return SeedingBudget {
             state: AdaptiveState::Throttled,
@@ -232,7 +234,7 @@ pub fn evaluate_budget(snap: &SystemSnapshot, overrides: &[OverrideEvent]) -> Se
     if snap.thermal_pressure == ThermalPressure::Serious {
         return SeedingBudget {
             state: AdaptiveState::Throttled,
-            max_upload_bps: ((uplink * 20) / 100).max(128_000),
+            max_upload_bps: pct_of(20).max(128_000),
             max_connections: 24,
             disk_io_priority: IoPriority::Idle,
             enable_super_seeding_rare: true,
@@ -243,7 +245,7 @@ pub fn evaluate_budget(snap: &SystemSnapshot, overrides: &[OverrideEvent]) -> Se
     if is_learned_quiet_window(overrides, snap.local_hour, snap.is_weekday, snap.now_unix) {
         return SeedingBudget {
             state: AdaptiveState::Throttled,
-            max_upload_bps: ((uplink * 10) / 100).max(128_000),
+            max_upload_bps: pct_of(10).max(128_000),
             max_connections: 16,
             disk_io_priority: IoPriority::Idle,
             enable_super_seeding_rare: true,
@@ -258,7 +260,7 @@ pub fn evaluate_budget(snap: &SystemSnapshot, overrides: &[OverrideEvent]) -> Se
     if snap.power_source == PowerSource::AcPower && is_night && is_idle_away {
         return SeedingBudget {
             state: AdaptiveState::Boosted,
-            max_upload_bps: (uplink * night_pct) / 100,
+            max_upload_bps: pct_of(night_pct),
             max_connections: base_conns.saturating_add(40),
             disk_io_priority: IoPriority::Normal,
             enable_super_seeding_rare: true,
@@ -269,7 +271,7 @@ pub fn evaluate_budget(snap: &SystemSnapshot, overrides: &[OverrideEvent]) -> Se
     if snap.power_source == PowerSource::AcPower && is_idle_away {
         return SeedingBudget {
             state: AdaptiveState::Boosted,
-            max_upload_bps: (uplink * idle_pct) / 100,
+            max_upload_bps: pct_of(idle_pct),
             max_connections: base_conns.saturating_add(20),
             disk_io_priority: IoPriority::Normal,
             enable_super_seeding_rare: true,
@@ -280,7 +282,7 @@ pub fn evaluate_budget(snap: &SystemSnapshot, overrides: &[OverrideEvent]) -> Se
     // 4. Normal active sharing
     SeedingBudget {
         state: AdaptiveState::Active,
-        max_upload_bps: (uplink * active_pct) / 100,
+        max_upload_bps: pct_of(active_pct),
         max_connections: base_conns,
         disk_io_priority: IoPriority::Low,
         enable_super_seeding_rare: true,

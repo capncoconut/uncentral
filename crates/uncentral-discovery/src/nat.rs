@@ -300,17 +300,18 @@ pub fn extract_ssdp_location(ssdp_response: &str) -> Option<String> {
     None
 }
 
-/// Ensures a UPnP descriptor or control URL targets strictly a private/link-local LAN IPv4
-/// host over plain HTTP (prevents malicious LAN SSDP responses from triggering public SSRF).
+/// Ensures a UPnP descriptor or control URL targets strictly an RFC-1918 private LAN IPv4
+/// host over plain HTTP with no embedded credentials (prevents malicious LAN SSDP responses
+/// from triggering public or cloud-metadata `169.254.169.254` SSRF).
 pub fn is_safe_lan_http_url(raw: &str) -> bool {
     let Ok(url) = Url::parse(raw) else {
         return false;
     };
-    if url.scheme() != "http" {
+    if url.scheme() != "http" || !url.username().is_empty() || url.password().is_some() {
         return false;
     }
     match url.host() {
-        Some(url::Host::Ipv4(ip)) => ip.is_private() || ip.is_link_local(),
+        Some(url::Host::Ipv4(ip)) => ip.is_private(),
         _ => false,
     }
 }
@@ -321,15 +322,33 @@ pub fn parse_upnp_wan_control_url(base_location: &str, xml: &str) -> Option<(Str
     let base = Url::parse(base_location).ok()?;
     for block in xml.split("<service>").skip(1) {
         let block = block.split("</service>").next().unwrap_or(block);
-        let svc_type = extract_xml_tag(block, "serviceType")?;
+        let Some(svc_type_raw) = extract_xml_tag(block, "serviceType") else {
+            continue;
+        };
+        let svc_type = svc_type_raw.trim();
+        if !is_safe_upnp_service_type(svc_type) {
+            continue;
+        }
         if !svc_type.contains("WANIPConnection:") && !svc_type.contains("WANPPPConnection:") {
             continue;
         }
-        let ctrl_rel = extract_xml_tag(block, "controlURL")?;
-        let resolved = base.join(ctrl_rel.trim()).ok()?;
-        return Some((svc_type.trim().to_owned(), resolved.to_string()));
+        let Some(ctrl_rel) = extract_xml_tag(block, "controlURL") else {
+            continue;
+        };
+        let Ok(resolved) = base.join(ctrl_rel.trim()) else {
+            continue;
+        };
+        return Some((svc_type.to_owned(), resolved.to_string()));
     }
     None
+}
+
+fn is_safe_upnp_service_type(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 256
+        && s.starts_with("urn:")
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'-' | b'_' | b'.'))
 }
 
 fn extract_xml_tag<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {

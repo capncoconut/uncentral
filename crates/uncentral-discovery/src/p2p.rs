@@ -100,6 +100,10 @@ impl PeerMetadata {
         info_bytes: Vec<u8>,
         expected: HybridInfoHash,
     ) -> Result<Self, P2pError> {
+        if expected.v1.is_none() && expected.v2.is_none() {
+            return Err(P2pError::MetadataHashMismatch);
+        }
+
         let sha1_digest: [u8; 20] = Sha1::digest(&info_bytes).into();
         let sha256_digest: [u8; 32] = Sha256::digest(&info_bytes).into();
 
@@ -197,6 +201,11 @@ impl PeerMetadata {
                         })?;
                     segs.push(s);
                 }
+                if segs.is_empty() {
+                    return Err(P2pError::MetadataFailed(String::from(
+                        "file entry has empty path list",
+                    )));
+                }
                 let rel_path = segs.join("/");
                 let has_pad_attr = fdict
                     .get(b"attr".as_slice())
@@ -215,7 +224,9 @@ impl PeerMetadata {
                     is_padding,
                     pieces_root,
                 });
-                cursor = cursor.saturating_add(len);
+                cursor = cursor.checked_add(len).ok_or_else(|| {
+                    P2pError::MetadataFailed(String::from("torrent total file length overflow"))
+                })?;
             }
         } else if let Some(single_len) = dict
             .get(b"length".as_slice())
@@ -291,8 +302,15 @@ impl PeerMetadata {
                 "torrent has zero non-padding files",
             )));
         }
+        let mut seen_paths: BTreeSet<String> = BTreeSet::new();
         for rel in &real_paths {
             validate_safe_rel_path(rel)?;
+            let normalized = rel.to_ascii_lowercase();
+            if !seen_paths.insert(normalized) {
+                return Err(P2pError::SafetyRejected(format!(
+                    "duplicate or case-colliding file path in torrent: '{rel}'"
+                )));
+            }
         }
         if is_dataset {
             validate_torrent_file_list_for_dataset(&real_paths)
@@ -1368,7 +1386,13 @@ pub fn parse_pex_added_ipv4(payload: &[u8]) -> Vec<SocketAddr> {
     for chunk in bytes.chunks_exact(6).take(50) {
         let ip = Ipv4Addr::new(chunk[0], chunk[1], chunk[2], chunk[3]);
         let port = u16::from_be_bytes([chunk[4], chunk[5]]);
-        if port > 0 && !ip.is_unspecified() {
+        if port > 0
+            && !ip.is_unspecified()
+            && !ip.is_loopback()
+            && !ip.is_link_local()
+            && !ip.is_multicast()
+            && !ip.is_broadcast()
+        {
             out.push(SocketAddr::V4(SocketAddrV4::new(ip, port)));
         }
     }

@@ -903,14 +903,29 @@ fn validate_download_rel_path(rel: &str) -> Result<PathBuf, TorrentEngineError> 
     Ok(clean)
 }
 
-/// Restricts BEP-19 web-seed base URLs to HTTPS (or loopback HTTP for local tests).
+/// Restricts BEP-19 web-seed base URLs to parsed HTTPS (or true loopback HTTP for local tests),
+/// rejecting lookalike domains like `http://localhost.attacker.com` or userinfo tricks.
 fn validate_web_seed_base_url(base_url: &str) -> Result<(), TorrentEngineError> {
     let trimmed = base_url.trim();
-    if trimmed.starts_with("https://")
-        || trimmed.starts_with("http://127.0.0.1")
-        || trimmed.starts_with("http://localhost")
-        || trimmed.starts_with("http://[::1]")
-    {
+    let parsed = url::Url::parse(trimmed).map_err(|_| {
+        TorrentEngineError::DownloadFailed(format!("invalid BEP-19 web-seed URL: {trimmed}"))
+    })?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(TorrentEngineError::DownloadFailed(format!(
+            "rejected BEP-19 web-seed URL with userinfo: {trimmed}"
+        )));
+    }
+    let allowed = match parsed.scheme() {
+        "https" => parsed.host().is_some(),
+        "http" => match parsed.host() {
+            Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            None => false,
+        },
+        _ => false,
+    };
+    if allowed {
         return Ok(());
     }
     Err(TorrentEngineError::DownloadFailed(format!(

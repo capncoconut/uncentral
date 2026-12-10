@@ -14,3 +14,4 @@
 *.deb
 *.AppImage
 *.mp4
+.tear-failures/

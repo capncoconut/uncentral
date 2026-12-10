@@ -228,7 +228,9 @@ pub fn scan_huggingface_hub(hub_dir: &Path) -> Vec<DetectedModel> {
         } else {
             continue;
         };
-        let repo_id = repo_encoded.replace("--", "/");
+        // Hugging Face encodes only the single `org/repo` separator as `--`, while repo names
+        // themselves may legitimately contain `--` (e.g. `models--org--my--model` -> `org/my--model`).
+        let repo_id = repo_encoded.replacen("--", "/", 1);
         let repo_dir = entry.path();
         let snapshots_dir = repo_dir.join("snapshots");
         if !snapshots_dir.is_dir() {

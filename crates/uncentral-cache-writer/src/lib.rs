@@ -98,64 +98,89 @@ fn commit_to_hf_cache_kind(
         return Err(CacheWriteError::InvalidRepoId(revision.to_owned()));
     }
 
-    let encoded_repo = format!("{kind_prefix}--{}", repo_id.replace('/', "--"));
-    let repo_dir = hub_dir.join(encoded_repo);
-    let blobs_dir = repo_dir.join("blobs");
-    let snap_dir = repo_dir.join("snapshots").join(revision);
-    let refs_dir = repo_dir.join("refs");
-
-    fs::create_dir_all(&blobs_dir)?;
-    fs::create_dir_all(&snap_dir)?;
-    fs::create_dir_all(&refs_dir)?;
-
+    // Phase 1: Validate all paths and verify every staged file's SHA-256 BEFORE mutating the cache
+    // so a failing multi-file commit never leaves behind a partial snapshot directory.
+    let mut verified_items = Vec::with_capacity(files.len());
     for item in files {
         validate_relative_path(&item.relative_path)?;
         let (sha256_hex, git_oid_hex) = hash_staged_file(&item.staged_path)?;
-        if let Some(ref expected) = item.expected_sha256 {
-            if !sha256_hex.eq_ignore_ascii_case(expected) {
-                return Err(CacheWriteError::HashMismatch {
-                    file: item.relative_path.clone(),
-                    expected: expected.clone(),
-                    actual: sha256_hex,
-                });
-            }
+        if let Some(ref expected) = item.expected_sha256
+            && !sha256_hex.eq_ignore_ascii_case(expected)
+        {
+            return Err(CacheWriteError::HashMismatch {
+                file: item.relative_path.clone(),
+                expected: expected.clone(),
+                actual: sha256_hex,
+            });
         }
-
         let blob_name = if item.is_lfs { sha256_hex } else { git_oid_hex };
-        let blob_dest = blobs_dir.join(&blob_name);
-        if !blob_dest.exists() {
-            atomic_move_or_copy(&item.staged_path, &blob_dest)?;
+        verified_items.push((item, blob_name));
+    }
+
+    let encoded_repo = format!("{kind_prefix}--{}", repo_id.replace('/', "--"));
+    let repo_dir = hub_dir.join(encoded_repo);
+    let blobs_dir = repo_dir.join("blobs");
+    let snapshots_root = repo_dir.join("snapshots");
+    let snap_dir = snapshots_root.join(revision);
+    let refs_dir = repo_dir.join("refs");
+
+    fs::create_dir_all(&blobs_dir)?;
+    fs::create_dir_all(&snapshots_root)?;
+    fs::create_dir_all(&refs_dir)?;
+
+    // Phase 2: Build the revision snapshot inside a hidden staging directory, then swap atomically.
+    let tmp_snap = snapshots_root.join(format!(".{revision}.uncentral.tmp"));
+    let _ = fs::remove_dir_all(&tmp_snap);
+    fs::create_dir_all(&tmp_snap)?;
+
+    let commit_res: Result<(), CacheWriteError> = (|| {
+        for (item, blob_name) in &verified_items {
+            let blob_dest = blobs_dir.join(blob_name);
+            if !blob_dest.exists() {
+                atomic_move_or_copy(&item.staged_path, &blob_dest)?;
+            }
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
                 let _ = fs::set_permissions(&blob_dest, fs::Permissions::from_mode(0o644));
             }
+
+            let link_path = tmp_snap.join(&item.relative_path);
+            if let Some(parent) = link_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            if link_path.exists() || link_path.symlink_metadata().is_ok() {
+                let _ = fs::remove_file(&link_path);
+            }
+
+            let depth = item.relative_path.matches('/').count();
+            let mut rel_target = PathBuf::new();
+            for _ in 0..(2 + depth) {
+                rel_target.push("..");
+            }
+            rel_target.push("blobs");
+            rel_target.push(blob_name);
+
+            link_snapshot_entry(&rel_target, &blob_dest, &link_path)?;
         }
 
-        let link_path = snap_dir.join(&item.relative_path);
-        if let Some(parent) = link_path.parent() {
-            fs::create_dir_all(parent)?;
+        if snap_dir.exists() {
+            fs::remove_dir_all(&snap_dir)?;
         }
-        if link_path.exists() || link_path.symlink_metadata().is_ok() {
-            let _ = fs::remove_file(&link_path);
-        }
+        fs::rename(&tmp_snap, &snap_dir)?;
 
-        let depth = item.relative_path.matches('/').count();
-        let mut rel_target = PathBuf::new();
-        for _ in 0..(2 + depth) {
-            rel_target.push("..");
-        }
-        rel_target.push("blobs");
-        rel_target.push(&blob_name);
+        // Atomically write refs/main via temporary file + rename
+        let ref_tmp = refs_dir.join(".main.uncentral.tmp");
+        let ref_final = refs_dir.join("main");
+        fs::write(&ref_tmp, format!("{revision}\n"))?;
+        fs::rename(&ref_tmp, &ref_final)?;
+        Ok(())
+    })();
 
-        link_snapshot_entry(&rel_target, &blob_dest, &link_path)?;
+    if let Err(err) = commit_res {
+        let _ = fs::remove_dir_all(&tmp_snap);
+        return Err(err);
     }
-
-    // Atomically write refs/main via temporary file + rename
-    let ref_tmp = refs_dir.join(".main.uncentral.tmp");
-    let ref_final = refs_dir.join("main");
-    fs::write(&ref_tmp, format!("{revision}\n"))?;
-    fs::rename(&ref_tmp, &ref_final)?;
 
     info!(kind = kind_prefix, repo = %repo_id, revision = %revision, files = files.len(), "installed verified asset into native Hugging Face cache");
     Ok(snap_dir)

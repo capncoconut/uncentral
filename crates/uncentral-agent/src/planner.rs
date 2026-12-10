@@ -304,6 +304,19 @@ impl AgentSession {
         // Canonical dependency order: configure -> scan -> ensure_model -> catalog -> status -> panic.
         let ordered = order_goals(&req.goals);
 
+        // Preflight safety & parameter validation BEFORE any mutating goal runs so failed
+        // multi-goal calls (e.g. ["configure", "panic"] without confirm_panic) are atomic.
+        if !req.plan_only {
+            if ordered.contains(&GoalKind::Panic) && !req.confirm_panic {
+                bail!(
+                    "`panic` is safety-gated: pass `\"confirm_panic\": true` only after explicit user confirmation"
+                );
+            }
+            if ordered.contains(&GoalKind::EnsureModel) && req.model.is_none() {
+                bail!("`ensure_model` goal requires `model: {{\"repo_id\": \"...\"}}`");
+            }
+        }
+
         if req.plan_only {
             let mut planned = Vec::new();
             let mut preview = BTreeMap::new();
@@ -328,6 +341,10 @@ impl AgentSession {
                 catalog: None,
             });
         }
+
+        // Only honor `receipt: "changed"` delta suppression if the caller's expected revision
+        // matches our current revision (a stale caller revision must receive fresh payloads).
+        let caller_in_sync = req.revision.is_none_or(|r| r == self.revision);
 
         let mut ran = Vec::new();
         let mut unchanged = Vec::new();
@@ -378,7 +395,7 @@ impl AgentSession {
             state_hashes.insert(key.clone(), digest);
             ran.push(key.clone());
 
-            if req.receipt == ReceiptMode::Changed && is_unchanged {
+            if req.receipt == ReceiptMode::Changed && caller_in_sync && is_unchanged {
                 unchanged.push(key);
             } else {
                 results.insert(key, value);

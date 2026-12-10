@@ -220,7 +220,7 @@ export const DEMO_TRANSFERS: TransferItem[] = [
 ];
 
 export function formatSpeed(bytesPerSec: number): string {
-  if (bytesPerSec <= 0) return "0 B/s";
+  if (!Number.isFinite(bytesPerSec) || bytesPerSec <= 0) return "0 B/s";
   const units = ["B/s", "KB/s", "MB/s", "GB/s"];
   let val = bytesPerSec;
   let i = 0;

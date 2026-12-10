@@ -279,14 +279,18 @@ pub fn validate_dataset_file_on_disk(rel_path: &str, disk_path: &Path) -> Result
     Ok(())
 }
 
-/// Validates every USTAR header inside a WebDataset `.tar` shard without extracting anything:
-/// rejects path traversal, symlinks/device nodes, and disallowed executable/script member types.
+/// Validates every USTAR / PAX header and inner payload magic bytes inside a WebDataset `.tar`
+/// shard without extracting anything: rejects USTAR `prefix` / PAX `path` traversal, symlinks,
+/// executable mode bits (`0o111`), disallowed extensions, and embedded binary/pickle magic bytes.
 fn validate_webdataset_tar(file: &mut File) -> Result<(), String> {
+    const MAX_PAX_BYTES: u64 = 64 * 1024;
+
     file.seek(SeekFrom::Start(0))
         .map_err(|e| format!("tar seek failed: {e}"))?;
     let mut header = [0u8; 512];
     let mut entries = 0usize;
     let mut zero_blocks = 0u8;
+    let mut pending_pax_path: Option<String> = None;
 
     loop {
         let mut read_so_far = 0usize;
@@ -338,36 +342,120 @@ fn validate_webdataset_tar(file: &mut File) -> Result<(), String> {
         let name_end = header[..100].iter().position(|&b| b == 0).unwrap_or(100);
         let name = std::str::from_utf8(&header[..name_end])
             .map_err(|_| String::from("non-UTF-8 tar member name"))?;
+        let prefix_end = header[345..500].iter().position(|&b| b == 0).unwrap_or(155);
+        let prefix = std::str::from_utf8(&header[345..345 + prefix_end])
+            .map_err(|_| String::from("non-UTF-8 tar USTAR prefix"))?;
+        let mode = parse_octal(&header[100..108])
+            .ok_or_else(|| String::from("invalid tar member mode"))?;
         let typeflag = header[156];
         let size = parse_octal(&header[124..136])
             .ok_or_else(|| String::from("invalid tar member size"))?;
 
-        // Reject symlinks, hardlinks, device nodes, FIFOs inside WebDataset tarballs
-        if !matches!(typeflag, 0 | b'0' | b'5' | b'x' | b'g') {
+        // Reject symlinks, hardlinks, device nodes, FIFOs, GNU LongLink tricks, and global PAX
+        if !matches!(typeflag, 0 | b'0' | b'5' | b'x') {
             return Err(format!(
                 "disallowed tar member typeflag '{typeflag}' in WebDataset shard"
             ));
         }
 
-        if matches!(typeflag, 0 | b'0') {
-            if name.contains("..") || name.starts_with('/') || name.contains('\\') {
-                return Err(format!("unsafe path '{name}' inside WebDataset tar"));
+        let padded_size = size.div_ceil(512).saturating_mul(512);
+
+        // Parse per-file PAX extended header (`typeflag == b'x'`) so `path=` / `linkpath=` cannot bypass checks
+        if typeflag == b'x' {
+            if size > MAX_PAX_BYTES {
+                return Err(String::from("oversized PAX header inside WebDataset tar"));
             }
-            let inner_ext = Path::new(name)
+            let mut pax_buf = vec![0u8; size as usize];
+            file.read_exact(&mut pax_buf)
+                .map_err(|e| format!("failed reading PAX header: {e}"))?;
+            let pad_rem = padded_size.saturating_sub(size);
+            if pad_rem > 0 {
+                file.seek(SeekFrom::Current(pad_rem as i64))
+                    .map_err(|e| format!("tar PAX pad seek failed: {e}"))?;
+            }
+            let pax_str = std::str::from_utf8(&pax_buf)
+                .map_err(|_| String::from("non-UTF-8 PAX header in WebDataset tar"))?;
+            for line in pax_str.lines() {
+                let Some((_len, kv)) = line.split_once(' ') else {
+                    continue;
+                };
+                if let Some(val) = kv.strip_prefix("linkpath=") {
+                    return Err(format!(
+                        "disallowed PAX linkpath '{val}' inside WebDataset tar"
+                    ));
+                }
+                if let Some(val) = kv.strip_prefix("path=") {
+                    pending_pax_path = Some(val.to_owned());
+                }
+            }
+            continue;
+        }
+
+        let effective_path = if let Some(pax_path) = pending_pax_path.take() {
+            pax_path
+        } else if !prefix.is_empty() {
+            format!("{prefix}/{name}")
+        } else {
+            name.to_owned()
+        };
+
+        if matches!(typeflag, 0 | b'0') {
+            if (mode & 0o111) != 0 {
+                return Err(format!(
+                    "executable mode (0o{mode:o}) disallowed inside WebDataset tar ('{effective_path}')"
+                ));
+            }
+            if effective_path.contains("..")
+                || effective_path.starts_with('/')
+                || effective_path.contains('\\')
+                || effective_path.contains('\0')
+            {
+                return Err(format!(
+                    "unsafe path '{effective_path}' inside WebDataset tar"
+                ));
+            }
+            let inner_ext = Path::new(&effective_path)
                 .extension()
                 .and_then(|e| e.to_str())
                 .map(str::to_ascii_lowercase)
                 .unwrap_or_default();
             if !ALLOWED_WEBDATASET_INNER_EXTENSIONS.contains(&inner_ext.as_str()) {
                 return Err(format!(
-                    "disallowed file extension '.{inner_ext}' inside WebDataset tar ('{name}')"
+                    "disallowed file extension '.{inner_ext}' inside WebDataset tar ('{effective_path}')"
                 ));
             }
-        }
 
-        let padded_size = size.div_ceil(512).saturating_mul(512);
-        file.seek(SeekFrom::Current(padded_size as i64))
-            .map_err(|e| format!("tar skip failed: {e}"))?;
+            // Sniff leading payload bytes inside the tar member for disguised executables/pickles/archives
+            let sniff_len = (size.min(64)) as usize;
+            if sniff_len > 0 {
+                let mut head = vec![0u8; sniff_len];
+                file.read_exact(&mut head)
+                    .map_err(|e| format!("tar payload read failed: {e}"))?;
+                if let Some(danger) = sniff_dangerous_magic(&head) {
+                    return Err(format!(
+                        "disguised {danger} inside WebDataset tar member '{effective_path}'"
+                    ));
+                }
+            }
+            let remaining_padded = padded_size.saturating_sub(sniff_len as u64);
+            if remaining_padded > 0 {
+                file.seek(SeekFrom::Current(remaining_padded as i64))
+                    .map_err(|e| format!("tar skip failed: {e}"))?;
+            }
+        } else {
+            if effective_path.contains("..")
+                || effective_path.starts_with('/')
+                || effective_path.contains('\\')
+            {
+                return Err(format!(
+                    "unsafe directory path '{effective_path}' inside WebDataset tar"
+                ));
+            }
+            if padded_size > 0 {
+                file.seek(SeekFrom::Current(padded_size as i64))
+                    .map_err(|e| format!("tar skip failed: {e}"))?;
+            }
+        }
     }
 }
 
