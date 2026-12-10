@@ -145,7 +145,11 @@ pub fn finalize_epoch_and_sign(
         let hours = (s.available_ms as f64) / 3_600_000.0;
         raw_points += gib * 100.0 * w + hours * 2.0 * w.sqrt();
 
+        let mut epoch_salt = [0u8; 16];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut epoch_salt);
         let mut h = blake3::Hasher::new();
+        h.update(b"uncentral:model-leaf:v1:");
+        h.update(&epoch_salt);
         h.update(s.infohash_canonical.as_bytes());
         h.update(&s.bytes_uploaded.to_le_bytes());
         h.update(&s.estimated_seeders.to_le_bytes());

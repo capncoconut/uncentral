@@ -157,19 +157,17 @@ pub fn parse_hybrid_magnet_infohash(magnet: &str) -> Option<HybridInfoHash> {
 fn build_http_client(network_mode: &NetworkMode) -> Result<reqwest::Client, DiscoveryError> {
     let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
-        .user_agent("Uncentral/0.1");
-    if let NetworkMode::Stealth(cfg) = network_mode {
-        let Some(ref proxy) = cfg.socks5_proxy else {
-            return Err(DiscoveryError::Transport(String::from(
-                "Stealth mode requires a SOCKS5 proxy (fail-closed: refusing direct Pirate Face HTTP query)",
-            )));
-        };
-        let full = if proxy.contains("://") {
-            proxy.clone()
+        .referer(false)
+        .user_agent(if network_mode.is_stealth() {
+            "Mozilla/5.0"
         } else {
-            format!("socks5h://{proxy}")
-        };
-        builder = builder.proxy(reqwest::Proxy::all(&full)?);
+            "Uncentral/0.1"
+        });
+    if let Some(proxy_url) = network_mode
+        .stealth_socks5h_proxy()
+        .map_err(|e| DiscoveryError::Transport(e.to_owned()))?
+    {
+        builder = builder.no_proxy().proxy(reqwest::Proxy::all(&proxy_url)?);
     }
     Ok(builder.build()?)
 }

@@ -344,7 +344,7 @@ pub struct StealthConfig {
     pub socks5_proxy: Option<String>,
     /// Optional explicit VPN interface name (e.g., `utun4`, `wg0`).
     pub vpn_interface: Option<String>,
-    /// Whether to use `.onion` Nostr relays when available.
+    /// Whether to use `.onion` Nostr relays when available (and suppress clearnet auto-publishing).
     pub prefer_onion_relays: bool,
 }
 
@@ -356,6 +356,105 @@ impl Default for StealthConfig {
             prefer_onion_relays: true,
         }
     }
+}
+
+impl StealthConfig {
+    /// Normalizes the configured SOCKS5 proxy into a `socks5h://` URL so hostnames ALWAYS
+    /// resolve remotely through the proxy (preventing local clearnet ISP DNS leaks).
+    /// Fails closed if no SOCKS5 proxy is configured or a non-SOCKS scheme is supplied.
+    pub fn normalized_socks5h_proxy(&self) -> Result<String, &'static str> {
+        let raw = self
+            .socks5_proxy
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("Stealth mode requires a SOCKS5 proxy (fail-closed)")?;
+
+        if let Some(rest) = raw.strip_prefix("socks5h://") {
+            if rest.is_empty() {
+                return Err("empty SOCKS5 proxy host");
+            }
+            return Ok(format!("socks5h://{rest}"));
+        }
+        if let Some(rest) = raw.strip_prefix("socks5://") {
+            if rest.is_empty() {
+                return Err("empty SOCKS5 proxy host");
+            }
+            // Upgrade `socks5://` to `socks5h://` to enforce remote DNS resolution over Tor/SOCKS5.
+            return Ok(format!("socks5h://{rest}"));
+        }
+        if raw.contains("://") {
+            return Err("Stealth mode only permits socks5h:// or socks5:// proxy schemes");
+        }
+        Ok(format!("socks5h://{raw}"))
+    }
+
+    /// Returns the raw `host:port` authority of the configured SOCKS5 proxy for `tokio_socks`.
+    pub fn socks5_host_port(&self) -> Result<String, &'static str> {
+        let normalized = self.normalized_socks5h_proxy()?;
+        let authority = normalized
+            .strip_prefix("socks5h://")
+            .unwrap_or(&normalized)
+            .trim_end_matches('/');
+        // Strip optional `user:pass@` prefix if present when extracting host:port
+        let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+        if host_port.is_empty() {
+            return Err("empty SOCKS5 proxy authority");
+        }
+        Ok(host_port.to_owned())
+    }
+
+    /// Returns whether a Nostr relay URL is permitted for querying in Stealth mode.
+    /// Rejects unencrypted `ws://` clearnet relays (allows `wss://` or Tor `.onion` relays).
+    pub fn is_relay_allowed(&self, relay_url: &str) -> bool {
+        let trimmed = relay_url.trim();
+        let is_onion = is_onion_url(trimmed);
+        if trimmed.starts_with("wss://") {
+            return true;
+        }
+        if trimmed.starts_with("ws://") && is_onion {
+            return true;
+        }
+        false
+    }
+
+    /// Returns whether automatic local-model NIP-94 announcements may be sent to `relay_url`
+    /// while Stealth mode is active. When `prefer_onion_relays` is true (default), suppresses
+    /// automatic publishing to clearnet Nostr relays so local inventory is never broadcast there.
+    pub fn should_auto_publish_relay(&self, relay_url: &str) -> bool {
+        if !self.is_relay_allowed(relay_url) {
+            return false;
+        }
+        if self.prefer_onion_relays {
+            return is_onion_url(relay_url.trim());
+        }
+        true
+    }
+}
+
+impl NetworkMode {
+    /// Returns `Ok(None)` in Everyday mode, or `Ok(Some("socks5h://..."))` in Stealth mode.
+    /// Always fails closed if Stealth mode is active without a valid SOCKS5 proxy.
+    pub fn stealth_socks5h_proxy(&self) -> Result<Option<String>, &'static str> {
+        match self {
+            Self::Everyday => Ok(None),
+            Self::Stealth(cfg) => cfg.normalized_socks5h_proxy().map(Some),
+        }
+    }
+
+    /// Returns true when Stealth mode is active.
+    pub const fn is_stealth(&self) -> bool {
+        matches!(self, Self::Stealth(_))
+    }
+}
+
+/// Returns true if `url` targets a Tor `.onion` hidden service host.
+pub fn is_onion_url(url: &str) -> bool {
+    let without_scheme = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = without_scheme.split('/').next().unwrap_or("");
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    let host = host_port.split(':').next().unwrap_or("");
+    host.to_ascii_lowercase().ends_with(".onion")
 }
 
 /// Top-level user configuration persisted locally.
@@ -452,5 +551,31 @@ mod tests {
         assert_eq!(format_bytes_human(38_400_000_000), "38.4 GB");
         assert_eq!(format_bytes_human(512), "512 B");
         assert_eq!(format_bytes_human(1_500_000_000_000), "1.50 TB");
+    }
+
+    #[test]
+    fn stealth_proxy_upgrades_to_socks5h_and_fails_closed() {
+        let mut cfg = StealthConfig::default();
+        assert_eq!(
+            cfg.normalized_socks5h_proxy().unwrap(),
+            "socks5h://127.0.0.1:9050"
+        );
+        cfg.socks5_proxy = Some(String::from("socks5://127.0.0.1:9150"));
+        assert_eq!(
+            cfg.normalized_socks5h_proxy().unwrap(),
+            "socks5h://127.0.0.1:9150"
+        );
+        cfg.socks5_proxy = Some(String::from("http://127.0.0.1:8080"));
+        assert!(cfg.normalized_socks5h_proxy().is_err());
+        cfg.socks5_proxy = None;
+        assert!(cfg.normalized_socks5h_proxy().is_err());
+
+        // Onion relay enforcement in Stealth mode
+        let onion_cfg = StealthConfig::default();
+        assert!(!onion_cfg.is_relay_allowed("ws://clearnet.example"));
+        assert!(onion_cfg.is_relay_allowed("ws://abcdef123456.onion"));
+        assert!(onion_cfg.is_relay_allowed("wss://relay.damus.io"));
+        assert!(!onion_cfg.should_auto_publish_relay("wss://relay.damus.io"));
+        assert!(onion_cfg.should_auto_publish_relay("ws://abcdef123456.onion"));
     }
 }

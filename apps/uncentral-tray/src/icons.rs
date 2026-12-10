@@ -2,7 +2,7 @@
 //! Uncentral SVG icon family (`assets/icons/uncentral-*-24.svg`), tinted and cached in memory
 //! with zero runtime SVG parsing or vector rasterizer overhead.
 
-use std::sync::OnceLock;
+use std::cell::RefCell;
 
 use tray_icon::Icon;
 
@@ -23,27 +23,29 @@ pub enum TrayVisualState {
     Alert,
 }
 
-/// Returns a cached native 32×32 HiDPI tray [`Icon`] for `state`.
+/// Returns a cached native 32×32 HiDPI tray [`Icon`] for `state` on the UI thread.
+/// Uses `thread_local!` so non-`Send` Win32 `HICON` handles work cleanly across all platforms.
 pub fn build_tray_icon(state: TrayVisualState) -> Icon {
-    static SEED_ICON: OnceLock<Icon> = OnceLock::new();
-    static IDLE_ICON: OnceLock<Icon> = OnceLock::new();
-    static PAUSED_ICON: OnceLock<Icon> = OnceLock::new();
-    static STEALTH_ICON: OnceLock<Icon> = OnceLock::new();
-    static ALERT_ICON: OnceLock<Icon> = OnceLock::new();
-
-    let slot = match state {
-        TrayVisualState::Seeding => &SEED_ICON,
-        TrayVisualState::Idle => &IDLE_ICON,
-        TrayVisualState::Paused => &PAUSED_ICON,
-        TrayVisualState::Stealth => &STEALTH_ICON,
-        TrayVisualState::Alert => &ALERT_ICON,
+    thread_local! {
+        static CACHE: RefCell<[Option<Icon>; 5]> = const { RefCell::new([None, None, None, None, None]) };
+    }
+    let idx = match state {
+        TrayVisualState::Seeding => 0,
+        TrayVisualState::Idle => 1,
+        TrayVisualState::Paused => 2,
+        TrayVisualState::Stealth => 3,
+        TrayVisualState::Alert => 4,
     };
-
-    slot.get_or_init(|| {
-        let (rgba, size) = rasterize_tray_rgba(state);
-        Icon::from_rgba(rgba, size, size).expect("pre-rasterized tray icon dimensions are valid")
+    CACHE.with(|cell| {
+        let mut slots = cell.borrow_mut();
+        slots[idx]
+            .get_or_insert_with(|| {
+                let (rgba, size) = rasterize_tray_rgba(state);
+                Icon::from_rgba(rgba, size, size)
+                    .expect("pre-rasterized tray icon dimensions are valid")
+            })
+            .clone()
     })
-    .clone()
 }
 
 /// Expands the compile-time pre-rasterized alpha mask for `state` into straight 32×32 RGBA bytes.

@@ -33,6 +33,9 @@ struct Args {
     /// BitTorrent TCP listen port (0 = OS-assigned ephemeral port).
     #[arg(long, default_value_t = 0)]
     port: u16,
+    /// Boot directly into fail-closed Stealth mode (no UDP/LSD socket bind, loopback-only listener).
+    #[arg(long, default_value_t = false)]
+    stealth: bool,
 }
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
@@ -59,9 +62,10 @@ async fn main() -> Result<()> {
         std::env::remove_var(IPC_TOKEN_ENV);
     }
 
-    let engine = Arc::new(NativeSwarmEngine::start(args.port).await?);
+    let engine = Arc::new(NativeSwarmEngine::start(args.port, args.stealth).await?);
     info!(
         port = engine.listen_port(),
+        stealth = args.stealth,
         libtorrent_compiled = uncentral_libtorrent_sys::is_libtorrent_compiled(),
         "seeder engine initialized"
     );

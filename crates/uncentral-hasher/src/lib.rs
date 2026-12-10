@@ -16,7 +16,7 @@ use sha2::Sha256;
 use thiserror::Error;
 use tracing::{debug, warn};
 use uncentral_core::{
-    DetectedModel, HybridInfoHash, InfoHashV1, InfoHashV2, ModelEcosystem, ModelFile,
+    DetectedModel, HybridInfoHash, InfoHashV1, InfoHashV2, ModelEcosystem, ModelFile, NetworkMode,
     VerificationStatus,
 };
 use uncentral_storage::{CachedFileHash, CachedTorrentRecord, EncryptedStore};
@@ -329,25 +329,41 @@ struct HfLfsPointer {
 }
 
 /// Fetches official Hugging Face LFS SHA-256 digests for `repo_id@revision` (no account needed).
-/// Returns an empty map gracefully when offline or rate-limited.
+/// Fails CLOSED in Stealth mode if no valid `socks5h://` proxy is configured (never leaks direct
+/// clearnet HTTPS or local ISP DNS queries). Returns an empty map gracefully when offline.
 pub async fn fetch_hf_official_sha256_map(
     repo_id: &str,
     revision: &str,
-    socks5_proxy: Option<&str>,
+    network_mode: &NetworkMode,
 ) -> HashMap<String, String> {
     let mut builder = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
-        .user_agent("uncentral/0.1");
-    if let Some(proxy_url) = socks5_proxy {
-        let full = if proxy_url.contains("://") {
-            proxy_url.to_owned()
+        .referer(false)
+        .user_agent(if network_mode.is_stealth() {
+            "Mozilla/5.0"
         } else {
-            format!("socks5h://{proxy_url}")
-        };
-        if let Ok(proxy) = reqwest::Proxy::all(&full) {
+            "uncentral/0.1"
+        });
+
+    match network_mode.stealth_socks5h_proxy() {
+        Ok(Some(proxy_url)) => {
+            builder = builder.no_proxy();
+            let Ok(proxy) = reqwest::Proxy::all(&proxy_url) else {
+                warn!("Stealth mode: invalid SOCKS5 proxy URL; failing closed on HF hash lookup");
+                return HashMap::new();
+            };
             builder = builder.proxy(proxy);
         }
+        Ok(None) => {}
+        Err(reason) => {
+            debug!(
+                reason,
+                "Stealth mode fail-closed: skipping direct HF hash lookup"
+            );
+            return HashMap::new();
+        }
     }
+
     let Ok(client) = builder.build() else {
         return HashMap::new();
     };

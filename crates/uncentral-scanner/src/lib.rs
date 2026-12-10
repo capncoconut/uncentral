@@ -799,7 +799,7 @@ impl ModelWatcher {
 
         for dir in roots.existing_watch_dirs() {
             if let Err(err) = watcher.watch(&dir, RecursiveMode::Recursive) {
-                warn!(path = %dir.display(), error = %err, "could not watch model dir");
+                warn!(error = %err, "could not watch model dir");
             }
         }
 

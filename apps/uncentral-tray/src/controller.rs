@@ -18,7 +18,7 @@ use uncentral_core::{
     format_bytes_human,
 };
 use uncentral_crypto::{LocalIdentity, generate_session_token};
-use uncentral_discovery::{LanCatalogBeacon, build_nip94_model_event, publish_to_relay};
+use uncentral_discovery::{LanCatalogBeacon, build_anonymous_nip94_model_event, publish_to_relay};
 use uncentral_hasher::{
     SynthesizedTorrent, apply_official_sha256_map, fetch_hf_official_sha256_map,
     hash_and_verify_model, synthesize_hybrid_torrent,
@@ -215,8 +215,12 @@ impl ManagedSeeder {
     }
 }
 
-/// Spawns `uncentral-seeder` and performs mutual authenticated IPC handshake.
-async fn spawn_isolated_seeder(paths: &AppPaths) -> Result<ManagedSeeder> {
+/// Spawns `uncentral-seeder`, performs mutual authenticated IPC handshake, and enforces the
+/// persisted `network_mode` from millisecond zero (`--stealth` CLI flag + immediate `SetNetworkMode`).
+async fn spawn_isolated_seeder(
+    paths: &AppPaths,
+    network_mode: &NetworkMode,
+) -> Result<ManagedSeeder> {
     let socket_path = default_socket_path(&paths.runtime_dir);
     let token = generate_session_token();
     let token_hex = hex::encode(*token);
@@ -224,7 +228,7 @@ async fn spawn_isolated_seeder(paths: &AppPaths) -> Result<ManagedSeeder> {
     let seeder_bin = locate_seeder_binary()?;
 
     #[cfg(unix)]
-    {
+    let mut managed = {
         let listener = uncentral_ipc::unix_transport::bind_secure_socket(&socket_path)?;
 
         let mut cmd = Command::new(&seeder_bin);
@@ -234,6 +238,9 @@ async fn spawn_isolated_seeder(paths: &AppPaths) -> Result<ManagedSeeder> {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit());
+        if network_mode.is_stealth() {
+            cmd.arg("--stealth");
+        }
 
         let child = cmd
             .spawn()
@@ -249,15 +256,15 @@ async fn spawn_isolated_seeder(paths: &AppPaths) -> Result<ManagedSeeder> {
         let ack: SeederEvent = read_frame(&mut stream).await?;
         debug!(?ack, "isolated seeder authenticated over local Unix socket");
 
-        Ok(ManagedSeeder {
+        ManagedSeeder {
             child,
             stream,
             socket_path,
-        })
-    }
+        }
+    };
 
     #[cfg(not(unix))]
-    {
+    let mut managed = {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let mut cmd = Command::new(&seeder_bin);
@@ -267,6 +274,9 @@ async fn spawn_isolated_seeder(paths: &AppPaths) -> Result<ManagedSeeder> {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit());
+        if network_mode.is_stealth() {
+            cmd.arg("--stealth");
+        }
         #[cfg(windows)]
         {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -282,12 +292,20 @@ async fn spawn_isolated_seeder(paths: &AppPaths) -> Result<ManagedSeeder> {
         let ack: SeederEvent = read_frame(&mut stream).await?;
         debug!(?ack, "isolated seeder authenticated over loopback IPC");
 
-        Ok(ManagedSeeder {
+        ManagedSeeder {
             child,
             stream,
             socket_path,
+        }
+    };
+
+    // Synchronize the exact NetworkMode (including custom SOCKS5 proxy) immediately on boot.
+    let _ = managed
+        .send_command(&SeederCommand::SetNetworkMode {
+            mode: network_mode.clone(),
         })
-    }
+        .await;
+    Ok(managed)
 }
 
 fn locate_seeder_binary() -> Result<PathBuf> {
@@ -318,7 +336,6 @@ pub async fn run_control_plane(
     let master_key = load_or_create_master_key_with_fallback(&paths)?;
     let dek = master_key.derive_db_key()?;
     let id_wrap = master_key.derive_identity_wrap_key()?;
-    let nostr_seed = master_key.derive_nostr_seed()?;
 
     let store = EncryptedStore::open(&paths.db_path, dek, id_wrap)?;
     let mut identity = store.load_or_create_identity()?;
@@ -349,13 +366,14 @@ pub async fn run_control_plane(
     );
     notify_ui();
 
-    let mut seeder: Option<ManagedSeeder> = match spawn_isolated_seeder(&paths).await {
-        Ok(s) => Some(s),
-        Err(err) => {
-            warn!(error = %err, "could not start uncentral-seeder child process yet");
-            None
-        }
-    };
+    let mut seeder: Option<ManagedSeeder> =
+        match spawn_isolated_seeder(&paths, &config.network_mode).await {
+            Ok(s) => Some(s),
+            Err(err) => {
+                warn!(error = %err, "could not start uncentral-seeder child process yet");
+                None
+            }
+        };
     let mut lan_beacon: Option<LanCatalogBeacon> = None;
 
     // Non-blocking FS watcher
@@ -420,9 +438,28 @@ pub async fn run_control_plane(
                                             .await;
                                     }
                                     if config.enable_nostr_catalog && slot.license.allows_auto_seed() {
-                                        if let Ok(ev) = build_nip94_model_event(&nostr_seed, slot, &synth.magnet_uri) {
-                                            for relay in &config.nostr_relays {
-                                                let relay = relay.clone();
+                                        // Sign each NIP-94 announcement with a fresh ephemeral keypair
+                                        // so separate models on this device are never cross-linkable.
+                                        // In Stealth mode, suppress clearnet relay auto-broadcasting
+                                        // when `prefer_onion_relays` is set.
+                                        let allowed_relays: Vec<String> = config
+                                            .nostr_relays
+                                            .iter()
+                                            .filter(|relay| match &config.network_mode {
+                                                NetworkMode::Everyday => true,
+                                                NetworkMode::Stealth(cfg) => {
+                                                    cfg.should_auto_publish_relay(relay)
+                                                }
+                                            })
+                                            .cloned()
+                                            .collect();
+                                        if !allowed_relays.is_empty()
+                                            && let Ok(ev) = build_anonymous_nip94_model_event(
+                                                slot,
+                                                &synth.magnet_uri,
+                                            )
+                                        {
+                                            for relay in allowed_relays {
                                                 let ev_clone = ev.clone();
                                                 let mode = config.network_mode.clone();
                                                 tokio::spawn(async move {
@@ -472,7 +509,8 @@ pub async fn run_control_plane(
                         if config.master_seeding_enabled {
                             panic_active = false;
                             if seeder.is_none() {
-                                seeder = spawn_isolated_seeder(&paths).await.ok();
+                                seeder =
+                                    spawn_isolated_seeder(&paths, &config.network_mode).await.ok();
                             }
                         }
                         let _ = store.save_config(&config);
@@ -490,7 +528,8 @@ pub async fn run_control_plane(
                         if enabled {
                             panic_active = false;
                             if seeder.is_none() {
-                                seeder = spawn_isolated_seeder(&paths).await.ok();
+                                seeder =
+                                    spawn_isolated_seeder(&paths, &config.network_mode).await.ok();
                             }
                         }
                         let _ = store.save_config(&config);
@@ -790,14 +829,9 @@ fn spawn_background_scan(
             return;
         }
 
-        let proxy = match &config.network_mode {
-            NetworkMode::Stealth(cfg) => cfg.socks5_proxy.clone(),
-            NetworkMode::Everyday => None,
-        };
-
         for mut m in discovered {
             if let (Some(repo), Some(rev)) = (m.hf_repo_id.as_deref(), m.hf_revision.as_deref()) {
-                let map = fetch_hf_official_sha256_map(repo, rev, proxy.as_deref()).await;
+                let map = fetch_hf_official_sha256_map(repo, rev, &config.network_mode).await;
                 apply_official_sha256_map(&mut m, &map);
             }
 

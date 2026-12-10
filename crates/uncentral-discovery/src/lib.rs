@@ -151,6 +151,23 @@ pub struct CatalogListing {
     pub published_at: i64,
 }
 
+/// Builds an **unlinkable** signed Nostr NIP-94 (`kind: 1063`) event using a fresh ephemeral
+/// CSPRNG secp256k1 keypair per announcement (zeroized immediately after signing) so publishing
+/// multiple local models never creates a cross-model or cross-session behavioral fingerprint.
+pub fn build_anonymous_nip94_model_event(
+    model: &DetectedModel,
+    magnet_uri: &str,
+) -> Result<NostrEvent, DiscoveryError> {
+    let mut ephemeral = [0u8; 32];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut ephemeral);
+    let res = build_nip94_model_event(&ephemeral, model, magnet_uri);
+    for b in &mut ephemeral {
+        // SAFETY: volatile write prevents dead-store elimination of the ephemeral secret seed.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    res
+}
+
 /// Builds a signed Nostr NIP-94 (`kind: 1063`) event advertising a verified, permissive local model.
 pub fn build_nip94_model_event(
     nostr_secret_seed: &[u8; 32],
@@ -399,9 +416,14 @@ async fn connect_relay_ws(
             Ok(ws)
         }
         NetworkMode::Stealth(cfg) => {
-            let proxy_addr = cfg.socks5_proxy.as_deref().ok_or_else(|| {
-                DiscoveryError::Transport(String::from("stealth mode requires a SOCKS5 proxy"))
-            })?;
+            if !cfg.is_relay_allowed(relay_url) {
+                return Err(DiscoveryError::Transport(String::from(
+                    "Stealth mode refuses unencrypted non-.onion ws:// Nostr relays",
+                )));
+            }
+            let proxy_addr = cfg
+                .socks5_host_port()
+                .map_err(|e| DiscoveryError::Transport(e.to_owned()))?;
             let host = url
                 .host_str()
                 .ok_or_else(|| DiscoveryError::Transport(String::from("relay missing host")))?;
@@ -409,7 +431,7 @@ async fn connect_relay_ws(
 
             let socks = tokio::time::timeout(
                 Duration::from_secs(10),
-                Socks5Stream::connect(proxy_addr, (host, port)),
+                Socks5Stream::connect(proxy_addr.as_str(), (host, port)),
             )
             .await
             .map_err(|_| DiscoveryError::Transport(String::from("stealth SOCKS5 timeout")))?
@@ -484,11 +506,26 @@ pub struct GitHubDeviceCode {
 }
 
 /// Starts an optional GitHub OAuth Device Flow (no client secret, no tracking).
-pub async fn start_github_device_flow(client_id: &str) -> Result<GitHubDeviceCode, DiscoveryError> {
-    let client = reqwest::Client::builder()
+/// Respects `network_mode` fail-closed (routes over `socks5h://` in Stealth mode).
+pub async fn start_github_device_flow(
+    client_id: &str,
+    network_mode: &NetworkMode,
+) -> Result<GitHubDeviceCode, DiscoveryError> {
+    let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
-        .user_agent("uncentral/0.1")
-        .build()?;
+        .referer(false)
+        .user_agent(if network_mode.is_stealth() {
+            "Mozilla/5.0"
+        } else {
+            "uncentral/0.1"
+        });
+    if let Some(proxy_url) = network_mode
+        .stealth_socks5h_proxy()
+        .map_err(|e| DiscoveryError::Transport(e.to_owned()))?
+    {
+        builder = builder.no_proxy().proxy(reqwest::Proxy::all(&proxy_url)?);
+    }
+    let client = builder.build()?;
     let resp = client
         .post("https://github.com/login/device/code")
         .header("Accept", "application/json")
@@ -559,5 +596,39 @@ mod tests {
         e1.verify().unwrap();
         e2.verify().unwrap();
         assert_ne!(e1.pubkey, e2.pubkey);
+    }
+
+    #[test]
+    fn anonymous_nip94_announcements_use_unlinkable_ephemeral_pubkeys() {
+        let v1: InfoHashV1 = "11".repeat(20).parse().unwrap();
+        let v2: InfoHashV2 = "22".repeat(32).parse().unwrap();
+        let ih = HybridInfoHash::hybrid(v1, v2);
+        let magnet = format!("magnet:?xt=urn:btih:{v1}&xt=urn:btmh:1220{v2}");
+        let model = DetectedModel {
+            id: String::from("hf:org/model@main"),
+            display_name: String::from("org/model"),
+            hf_repo_id: Some(String::from("org/model")),
+            hf_revision: Some(String::from("main")),
+            architecture: None,
+            ecosystem: ModelEcosystem::HuggingFace,
+            root_path: PathBuf::from("/tmp/m"),
+            files: Vec::new(),
+            total_bytes: 1024,
+            license: LicensePolicy::AutoSeedPermissive {
+                spdx_id: String::from("MIT"),
+            },
+            verification: VerificationStatus::VerifiedOfficial { verified_files: 1 },
+            infohash: Some(ih),
+            web_seed_url: None,
+            seeding_enabled: true,
+        };
+        let a = build_anonymous_nip94_model_event(&model, &magnet).unwrap();
+        let b = build_anonymous_nip94_model_event(&model, &magnet).unwrap();
+        parse_and_verify_nip94_listing(&a).unwrap();
+        parse_and_verify_nip94_listing(&b).unwrap();
+        assert_ne!(
+            a.pubkey, b.pubkey,
+            "two NIP-94 announcements must never share a linkable static Nostr pubkey"
+        );
     }
 }

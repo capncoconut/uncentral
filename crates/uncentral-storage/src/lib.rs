@@ -87,11 +87,13 @@ impl EncryptedStore {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        // Cap SQLite page cache (~2 MiB), disable mmap ballooning, and cap WAL file growth (4 MiB)
+        // Cap SQLite page cache (~2 MiB), disable mmap ballooning, cap WAL growth (4 MiB),
+        // and overwrite freed pages with zeros immediately (`secure_delete = ON`).
         conn.pragma_update(None, "cache_size", -2000)?;
         conn.pragma_update(None, "temp_store", "MEMORY")?;
         conn.pragma_update(None, "mmap_size", 0)?;
         conn.pragma_update(None, "journal_size_limit", 4_194_304)?;
+        conn.pragma_update(None, "secure_delete", "ON")?;
         let store = Self {
             conn,
             dek,
@@ -255,6 +257,13 @@ impl EncryptedStore {
         h.finalize().to_hex().to_string()
     }
 
+    fn hashed_model_key(model_id: &str) -> String {
+        let mut h = blake3::Hasher::new();
+        h.update(b"uncentral:model-id:v1:");
+        h.update(model_id.as_bytes());
+        h.finalize().to_hex().to_string()
+    }
+
     /// Looks up an incremental file hash if `(size_bytes, mtime_ns)` still match.
     /// Stores only a BLAKE3 digest of `path` in SQLite so raw user home paths never appear at rest.
     pub fn get_cached_file_hash(
@@ -308,77 +317,79 @@ impl EncryptedStore {
     }
 
     /// Retrieves a cached deterministic `.torrent` if the content fingerprint matches.
+    /// Both the lookup key (`model_id`) and the serialized torrent payload are protected at rest.
     pub fn get_cached_torrent(
         &self,
         model_id: &str,
         content_fingerprint: &str,
     ) -> Result<Option<CachedTorrentRecord>, StorageError> {
-        let row = self
+        let key = Self::hashed_model_key(model_id);
+        let row: Option<Vec<u8>> = self
             .conn
             .query_row(
-                "SELECT model_id, content_fingerprint, infohash_v1, infohash_v2, torrent_bytes
+                "SELECT torrent_bytes
                  FROM torrent_cache
                  WHERE model_id = ?1 AND content_fingerprint = ?2",
-                params![model_id, content_fingerprint],
-                |r| {
-                    Ok(CachedTorrentRecord {
-                        model_id: r.get(0)?,
-                        content_fingerprint: r.get(1)?,
-                        infohash_v1: r.get(2)?,
-                        infohash_v2: r.get(3)?,
-                        torrent_bytes: r.get(4)?,
-                    })
-                },
+                params![key, content_fingerprint],
+                |r| r.get(0),
             )
             .optional()?;
-        Ok(row)
+        let Some(blob) = row else {
+            return Ok(None);
+        };
+        let aad = format!("uncentral:torrent:{key}");
+        let pt = self.dek.open(aad.as_bytes(), &blob)?;
+        let mut rec: CachedTorrentRecord = serde_json::from_slice(&pt)?;
+        model_id.clone_into(&mut rec.model_id);
+        Ok(Some(rec))
     }
 
-    /// Stores a deterministic `.torrent` synthesis record in cache.
+    /// Stores a deterministic `.torrent` synthesis record AEAD-encrypted at rest under a hashed key
+    /// so raw model names, filenames, and infohashes never appear in plaintext SQLite pages.
     pub fn upsert_cached_torrent(&self, rec: &CachedTorrentRecord) -> Result<(), StorageError> {
+        let key = Self::hashed_model_key(&rec.model_id);
+        let aad = format!("uncentral:torrent:{key}");
+        let plaintext = serde_json::to_vec(rec)?;
+        let ciphertext = self.dek.seal(aad.as_bytes(), &plaintext)?;
         self.conn.execute(
             "INSERT INTO torrent_cache (model_id, content_fingerprint, infohash_v1, infohash_v2, torrent_bytes)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+             VALUES (?1, ?2, NULL, NULL, ?3)
              ON CONFLICT(model_id) DO UPDATE SET
                content_fingerprint = excluded.content_fingerprint,
-               infohash_v1 = excluded.infohash_v1,
-               infohash_v2 = excluded.infohash_v2,
+               infohash_v1 = NULL,
+               infohash_v2 = NULL,
                torrent_bytes = excluded.torrent_bytes",
-            params![
-                rec.model_id,
-                rec.content_fingerprint,
-                rec.infohash_v1,
-                rec.infohash_v2,
-                rec.torrent_bytes
-            ],
+            params![key, rec.content_fingerprint, ciphertext],
         )?;
         Ok(())
     }
 
     /// Returns an explicit user override for a model's seeding toggle, if set.
     pub fn get_model_seeding_override(&self, model_id: &str) -> Result<Option<bool>, StorageError> {
+        let key = Self::hashed_model_key(model_id);
         let enabled: Option<i64> = self
             .conn
             .query_row(
                 "SELECT seeding_enabled FROM model_preferences WHERE model_id = ?1",
-                params![model_id],
+                params![key],
                 |r| r.get(0),
             )
             .optional()?;
         Ok(enabled.map(|v| v != 0))
     }
 
-    /// Persists a user's per-model seeding toggle.
+    /// Persists a user's per-model seeding toggle under a BLAKE3-hashed key (no plaintext model IDs at rest).
     pub fn set_model_seeding_override(
         &self,
         model_id: &str,
         enabled: bool,
     ) -> Result<(), StorageError> {
+        let key = Self::hashed_model_key(model_id);
         self.conn.execute(
             "INSERT INTO model_preferences (model_id, seeding_enabled)
              VALUES (?1, ?2)
              ON CONFLICT(model_id) DO UPDATE SET seeding_enabled = excluded.seeding_enabled",
-            params![model_id, i64::from(enabled)],
+            params![key, i64::from(enabled)],
         )?;
         Ok(())
     }
@@ -457,13 +468,18 @@ impl EncryptedStore {
         Ok(events)
     }
 
-    /// Panic-mode cleanup: wipes transient caches and override logs, leaving permanent proofs intact unless identity is rotated.
+    /// Panic-mode forensic cleanup: zeroes and removes all transient caches, model preferences,
+    /// file hash indices, and override logs, compacts the main database, and truncates the WAL
+    /// file so zero deleted pages survive on disk.
     pub fn wipe_transient_state(&self) -> Result<(), StorageError> {
         self.conn.execute_batch(
             "
             DELETE FROM torrent_cache;
+            DELETE FROM file_hash_cache;
+            DELETE FROM model_preferences;
             DELETE FROM override_events;
             VACUUM;
+            PRAGMA wal_checkpoint(TRUNCATE);
             ",
         )?;
         Ok(())
@@ -566,9 +582,33 @@ mod tests {
                 })
                 .unwrap();
             store.save_config(&AppConfig::default()).unwrap();
+            store
+                .set_model_seeding_override("hf:secret-org/Secret-Model-70B@main", true)
+                .unwrap();
+            store
+                .upsert_cached_torrent(&CachedTorrentRecord {
+                    model_id: String::from("hf:secret-org/Secret-Model-70B@main"),
+                    content_fingerprint: String::from("fp-1"),
+                    infohash_v1: Some(String::from("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef")),
+                    infohash_v2: None,
+                    torrent_bytes: b"d4:info4:secret-model-bytesee".to_vec(),
+                })
+                .unwrap();
+            assert_eq!(
+                store
+                    .get_model_seeding_override("hf:secret-org/Secret-Model-70B@main")
+                    .unwrap(),
+                Some(true)
+            );
+            assert!(
+                store
+                    .get_cached_torrent("hf:secret-org/Secret-Model-70B@main", "fp-1")
+                    .unwrap()
+                    .is_some()
+            );
         }
 
-        // Verify zero plaintext path or username substrings exist anywhere in raw SQLite bytes on disk.
+        // Verify zero plaintext path, username, model name, or torrent bytes exist in SQLite on disk.
         let raw_db_bytes = std::fs::read(&db_path).unwrap();
         let raw_lossy = String::from_utf8_lossy(&raw_db_bytes);
         assert!(
@@ -579,6 +619,43 @@ mod tests {
             !raw_lossy.contains("model.safetensors"),
             "plaintext filename leaked into SQLite database on disk!"
         );
+        assert!(
+            !raw_lossy.contains("Secret-Model-70B"),
+            "plaintext model_id leaked into SQLite database on disk!"
+        );
+        assert!(
+            !raw_lossy.contains("secret-model-bytes"),
+            "plaintext torrent_bytes leaked into SQLite database on disk!"
+        );
+
+        // Verify Panic forensic wipe clears file_hash_cache, model_preferences, and torrent_cache
+        {
+            let store = EncryptedStore::open(
+                &db_path,
+                mk.derive_db_key().unwrap(),
+                mk.derive_identity_wrap_key().unwrap(),
+            )
+            .unwrap();
+            store.wipe_transient_state().unwrap();
+            assert_eq!(
+                store
+                    .get_model_seeding_override("hf:secret-org/Secret-Model-70B@main")
+                    .unwrap(),
+                None
+            );
+            assert_eq!(
+                store
+                    .get_cached_file_hash(sensitive_path, 4096, 12345)
+                    .unwrap(),
+                None
+            );
+            assert_eq!(
+                store
+                    .get_cached_torrent("hf:secret-org/Secret-Model-70B@main", "fp-1")
+                    .unwrap(),
+                None
+            );
+        }
 
         // Tamper fuzz: flipping any byte in encrypted config ciphertext MUST fail AEAD verification.
         let raw_conn = Connection::open(&db_path).unwrap();

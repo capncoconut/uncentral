@@ -129,15 +129,27 @@ pub struct NativeSwarmEngine {
 
 impl NativeSwarmEngine {
     /// Starts the TCP BitTorrent peer wire listener and background LAN LSD announcer.
-    pub async fn start(bind_port: u16) -> Result<Self, TorrentEngineError> {
-        let listener = TcpListener::bind(("0.0.0.0", bind_port)).await?;
+    /// When `initial_stealth` is true, boots fail-closed: binds TCP on `127.0.0.1` only (zero
+    /// LAN exposure) and NEVER opens a UDP/LSD socket unless switched back to Everyday mode.
+    pub async fn start(bind_port: u16, initial_stealth: bool) -> Result<Self, TorrentEngineError> {
+        let bind_ip = if initial_stealth {
+            "127.0.0.1"
+        } else {
+            "0.0.0.0"
+        };
+        let listener = TcpListener::bind((bind_ip, bind_port)).await?;
         let listen_port = listener.local_addr()?.port();
 
-        let peer_id = generate_peer_id(false);
+        let peer_id = generate_peer_id(initial_stealth);
+        let initial_mode = if initial_stealth {
+            NetworkMode::Stealth(uncentral_core::StealthConfig::default())
+        } else {
+            NetworkMode::Everyday
+        };
         let state = Arc::new(SharedState {
             seeds_by_wire_hash: Mutex::new(HashMap::new()),
             seeds_by_model_id: Mutex::new(HashMap::new()),
-            network_mode: Mutex::new(NetworkMode::Everyday),
+            network_mode: Mutex::new(initial_mode),
             budget: Mutex::new(EngineBudget {
                 paused: false,
                 max_upload_bps: 2_000_000,
@@ -146,12 +158,12 @@ impl NativeSwarmEngine {
             }),
             total_uploaded_bytes: AtomicU64::new(0),
             active_connections: AtomicU64::new(0),
-            stealth_active: AtomicBool::new(false),
-            udp_disabled: AtomicBool::new(false),
+            stealth_active: AtomicBool::new(initial_stealth),
+            udp_disabled: AtomicBool::new(initial_stealth),
             peer_id: Mutex::new(peer_id),
         });
 
-        let (udp_control_tx, udp_control_rx) = watch::channel(true);
+        let (udp_control_tx, udp_control_rx) = watch::channel(!initial_stealth);
 
         // Spawn TCP BitTorrent Peer Wire server (enforces Stealth drop + max_connections)
         let tcp_state = Arc::clone(&state);
@@ -245,22 +257,20 @@ impl NativeSwarmEngine {
 
         let mut builder = reqwest::Client::builder()
             .timeout(Duration::from_secs(300))
-            .user_agent("Uncentral/0.1");
-
-        if let NetworkMode::Stealth(cfg) = mode {
-            let proxy_addr = cfg.socks5_proxy.ok_or_else(|| {
-                TorrentEngineError::StealthBlocked(String::from(
-                    "stealth download requires SOCKS5 proxy",
-                ))
-            })?;
-            let full_proxy = if proxy_addr.contains("://") {
-                proxy_addr
+            .referer(false)
+            .user_agent(if mode.is_stealth() {
+                "Mozilla/5.0"
             } else {
-                format!("socks5h://{proxy_addr}")
-            };
+                "Uncentral/0.1"
+            });
+
+        if let Some(full_proxy) = mode
+            .stealth_socks5h_proxy()
+            .map_err(|e| TorrentEngineError::StealthBlocked(e.to_owned()))?
+        {
             let proxy = reqwest::Proxy::all(&full_proxy)
                 .map_err(|e| TorrentEngineError::StealthBlocked(e.to_string()))?;
-            builder = builder.proxy(proxy);
+            builder = builder.no_proxy().proxy(proxy);
         }
 
         let client = builder
@@ -526,12 +536,16 @@ async fn handle_peer_connection(
     seed.connected_peers.fetch_add(1, Ordering::Relaxed);
     let _peer_guard = PeerCountGuard(Arc::clone(&seed));
 
-    // 2. Send our 68-byte handshake (BEP-10 extension bit set; anonymous peer_id in Stealth mode)
+    // 2. Send our 68-byte handshake (BEP-10 extension bit set; fresh random peer_id in Stealth mode)
     let mut reply_hs = [0u8; 68];
     reply_hs[..20].copy_from_slice(BT_PROTOCOL_HEADER);
     reply_hs[25] |= 0x10; // BEP-10 Extension Protocol
     reply_hs[28..48].copy_from_slice(&wire_ih);
-    let my_peer_id = *state.peer_id.lock().expect("peer_id lock poisoned");
+    let my_peer_id = if state.stealth_active.load(Ordering::Acquire) {
+        generate_peer_id(true)
+    } else {
+        *state.peer_id.lock().expect("peer_id lock poisoned")
+    };
     reply_hs[48..68].copy_from_slice(&my_peer_id);
     tokio::time::timeout(PEER_WRITE_TIMEOUT, stream.write_all(&reply_hs))
         .await
@@ -862,7 +876,7 @@ mod tests {
         };
         let synth = synthesize_hybrid_torrent(&model, None).unwrap();
 
-        let engine = NativeSwarmEngine::start(0).await.unwrap();
+        let engine = NativeSwarmEngine::start(0, false).await.unwrap();
         engine
             .add_seed(SeedSpec {
                 model_id: model.id.clone(),
@@ -964,5 +978,24 @@ mod tests {
         assert!(validate_web_seed_base_url("http://untrusted.example/model").is_err());
         assert!(validate_web_seed_base_url("https://huggingface.co/org/repo/resolve/main").is_ok());
         assert!(validate_web_seed_base_url("http://127.0.0.1:9999/test").is_ok());
+    }
+
+    #[tokio::test]
+    async fn stealth_boot_never_opens_udp_and_rejects_clearnet_peers() {
+        let engine = NativeSwarmEngine::start(0, true).await.unwrap();
+        let m = engine.metrics();
+        assert!(m.stealth_active);
+        assert!(m.udp_disabled);
+
+        let mut peer = TcpStream::connect(("127.0.0.1", engine.listen_port()))
+            .await
+            .unwrap();
+        let _ = peer.write_all(&[0u8; 68]).await;
+        let mut buf = [0u8; 68];
+        let res = tokio::time::timeout(Duration::from_secs(2), peer.read_exact(&mut buf)).await;
+        assert!(
+            matches!(res, Ok(Err(_))),
+            "stealth-booted seeder must drop direct clearnet inbound connections from t=0"
+        );
     }
 }

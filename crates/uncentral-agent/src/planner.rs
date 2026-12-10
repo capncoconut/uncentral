@@ -597,7 +597,7 @@ async fn run_scan(spec: &ScanSpec, store: &EncryptedStore) -> Result<Value> {
             if spec.online
                 && let (Some(repo), Some(rev)) = (m.hf_repo_id.as_deref(), m.hf_revision.as_deref())
             {
-                let map = fetch_hf_official_sha256_map(repo, rev, None).await;
+                let map = fetch_hf_official_sha256_map(repo, rev, &config.network_mode).await;
                 apply_official_sha256_map(m, &map);
             }
             let conc = detect_hash_concurrency_for_path(&m.root_path);
@@ -661,7 +661,7 @@ async fn run_ensure_model(
                 && let (Some(repo), Some(rev)) =
                     (model.hf_repo_id.as_deref(), model.hf_revision.as_deref())
             {
-                let map = fetch_hf_official_sha256_map(repo, rev, None).await;
+                let map = fetch_hf_official_sha256_map(repo, rev, &config.network_mode).await;
                 if let Ok(Some(pf)) = lookup_pirateface_listing(repo, &config.network_mode).await {
                     pirateface_seeders = Some(pf.seeders);
                 }
@@ -729,6 +729,11 @@ async fn run_catalog(spec: &CatalogQuerySpec, store: &EncryptedStore) -> Result<
     let mut relay_errors = Vec::new();
 
     for relay in &config.nostr_relays {
+        if let NetworkMode::Stealth(ref cfg) = config.network_mode
+            && !cfg.is_relay_allowed(relay)
+        {
+            continue;
+        }
         match fetch_catalog_from_relay(relay, spec.limit, &config.network_mode).await {
             Ok(listings) => {
                 for item in listings {
@@ -949,19 +954,18 @@ pub async fn download_to_real_hf_cache(
 ) -> Result<PathBuf> {
     let mut builder = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(300))
-        .user_agent("Uncentral/0.1");
-    if let NetworkMode::Stealth(ref cfg) = config.network_mode {
-        let Some(ref proxy) = cfg.socks5_proxy else {
-            bail!(
-                "Stealth mode requires a SOCKS5 proxy (fail-closed: refusing direct Hugging Face HTTP download)"
-            );
-        };
-        let full = if proxy.contains("://") {
-            proxy.clone()
+        .referer(false)
+        .user_agent(if config.network_mode.is_stealth() {
+            "Mozilla/5.0"
         } else {
-            format!("socks5h://{proxy}")
-        };
-        builder = builder.proxy(reqwest::Proxy::all(&full)?);
+            "Uncentral/0.1"
+        });
+    if let Some(proxy_url) = config
+        .network_mode
+        .stealth_socks5h_proxy()
+        .map_err(|e| anyhow::anyhow!("{e} (fail-closed: refusing direct Hugging Face download)"))?
+    {
+        builder = builder.no_proxy().proxy(reqwest::Proxy::all(&proxy_url)?);
     }
     let client = builder.build()?;
 
@@ -1011,16 +1015,15 @@ pub async fn download_to_real_hf_cache(
             let repo_id = repo_id.to_owned();
             let rev = rev.to_owned();
             async move {
-                let dl_url = format!(
-                    "https://huggingface.co/{repo_id}/resolve/{rev}/{}",
-                    entry.path
-                );
-                let dest = staging.join(&entry.path);
+                let clean_rel = validate_remote_rel_path(&entry.path)?;
+                let url_path = clean_rel.to_string_lossy().replace('\\', "/");
+                let dl_url = format!("https://huggingface.co/{repo_id}/resolve/{rev}/{url_path}");
+                let dest = staging.join(&clean_rel);
                 download_file_streaming(&client, &dl_url, &dest, entry.size).await?;
                 let is_lfs = entry.lfs.is_some();
                 let expected_sha256 = entry.lfs.map(|l| l.oid);
                 Ok(StagedFile {
-                    relative_path: entry.path,
+                    relative_path: url_path,
                     staged_path: dest,
                     expected_sha256,
                     is_lfs,
@@ -1040,6 +1043,23 @@ pub async fn download_to_real_hf_cache(
     let snap = commit_to_huggingface_cache(&hub_dir, repo_id, rev, &staged)?;
     let _ = tokio::fs::remove_dir_all(&staging).await;
     Ok(snap)
+}
+
+fn validate_remote_rel_path(rel: &str) -> Result<PathBuf> {
+    if rel.is_empty() || rel.contains('\0') || rel.contains('\\') || rel.contains(':') {
+        bail!("unsafe remote file path rejected: {rel}");
+    }
+    let mut clean = PathBuf::new();
+    for comp in std::path::Path::new(rel).components() {
+        match comp {
+            std::path::Component::Normal(seg) if !seg.is_empty() => clean.push(seg),
+            _ => bail!("path traversal component rejected in remote file path: {rel}"),
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        bail!("empty remote file path rejected");
+    }
+    Ok(clean)
 }
 
 #[cfg(test)]
@@ -1195,5 +1215,30 @@ mod tests {
             .expect("plan_only");
         assert!(dry.plan_only);
         assert!(store.load_config().expect("cfg").master_seeding_enabled);
+    }
+
+    #[tokio::test]
+    async fn stealth_fail_closed_and_remote_path_traversal_rejected() {
+        assert!(validate_remote_rel_path("../../.ssh/authorized_keys").is_err());
+        assert!(validate_remote_rel_path("/etc/passwd").is_err());
+        assert!(validate_remote_rel_path("a\\b.bin").is_err());
+        assert!(validate_remote_rel_path("weights/model.safetensors").is_ok());
+
+        let (_dir, paths, _store, _id) = test_env();
+        let stealth_no_proxy = AppConfig {
+            network_mode: NetworkMode::Stealth(StealthConfig {
+                socks5_proxy: None,
+                vpn_interface: None,
+                prefer_onion_relays: true,
+            }),
+            ..Default::default()
+        };
+        let err = download_to_real_hf_cache("Qwen/Qwen2.5-0.5B", "main", &paths, &stealth_no_proxy)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("fail-closed"),
+            "unexpected error: {err}"
+        );
     }
 }

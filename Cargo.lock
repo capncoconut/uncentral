@@ -5284,6 +5284,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "hex",
+ "rand 0.8.8",
  "serde",
  "thiserror 2.0.21",
  "uncentral-core",

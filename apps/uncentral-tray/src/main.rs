@@ -143,7 +143,12 @@ impl ApplicationHandler<UserEvent> for TrayApp {
             }
             UserEvent::WebAction(action) => {
                 let is_quit = matches!(action, UiAction::Quit);
+                let is_panic = matches!(action, UiAction::PanicStop);
                 let _ = self.action_tx.try_send(action);
+                if is_panic {
+                    // Drop the WebView immediately on Panic to purge in-memory DOM state & helpers.
+                    self.window = None;
+                }
                 if is_quit {
                     event_loop.exit();
                 }
@@ -156,7 +161,11 @@ impl ApplicationHandler<UserEvent> for TrayApp {
                         }
                         other => {
                             let is_quit = matches!(other, UiAction::Quit);
+                            let is_panic = matches!(other, UiAction::PanicStop);
                             let _ = self.action_tx.try_send(other);
+                            if is_panic {
+                                self.window = None;
+                            }
                             if is_quit {
                                 event_loop.exit();
                             }

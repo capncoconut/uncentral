@@ -130,7 +130,7 @@ pub fn commit_to_huggingface_cache(
     fs::write(&ref_tmp, format!("{revision}\n"))?;
     fs::rename(&ref_tmp, &ref_final)?;
 
-    info!(repo = %repo_id, revision = %revision, path = %snap_dir.display(), "installed verified model into native Hugging Face cache");
+    info!(repo = %repo_id, revision = %revision, files = files.len(), "installed verified model into native Hugging Face cache");
     Ok(snap_dir)
 }
 

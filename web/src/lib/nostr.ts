@@ -54,11 +54,13 @@ function getTag(tags: string[][], key: string): string | undefined {
 export function parseNip94Event(ev: RawNostrEvent): CatalogModel | null {
   if (ev.kind !== 1063) return null;
   const magnetUri = getTag(ev.tags, "magnet");
-  if (!magnetUri || !magnetUri.startsWith("magnet:?")) return null;
+  if (!magnetUri || !magnetUri.startsWith("magnet:?xt=urn:bt")) return null;
 
   const sizeRaw = getTag(ev.tags, "size");
   const sizeBytes = sizeRaw ? Number.parseInt(sizeRaw, 10) || 0 : 0;
   const license = getTag(ev.tags, "license") ?? "Unspecified";
+  const rawUrl = getTag(ev.tags, "url")?.trim();
+  const webSeedUrl = rawUrl && rawUrl.startsWith("https://") ? rawUrl : undefined;
 
   return {
     id: ev.id,
@@ -70,7 +72,7 @@ export function parseNip94Event(ev: RawNostrEvent): CatalogModel | null {
     verified: getTag(ev.tags, "verified") === "hf-sha256",
     sizeBytes,
     magnetUri,
-    webSeedUrl: getTag(ev.tags, "url"),
+    webSeedUrl,
     infohashV2: getTag(ev.tags, "x"),
     pubkey: ev.pubkey,
     createdAt: ev.created_at,
