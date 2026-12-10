@@ -61,14 +61,14 @@ uncentral-ctl agent install
 cargo build --workspace --release
 
 # macOS Menu Bar + Desktop app (.app + drag-to-Applications .dmg)
-packaging/macos/build-dmg.sh 0.1.1 target/release
+packaging/macos/build-dmg.sh 0.1.0 target/release
 
 # Linux (.deb + .AppImage + .tar.gz)
-packaging/linux/build-deb.sh 0.1.1 target/release
-packaging/linux/build-appimage.sh 0.1.1 target/release
+packaging/linux/build-deb.sh 0.1.0 target/release
+packaging/linux/build-appimage.sh 0.1.0 target/release
 
 # Windows (.msi + portable .zip, in PowerShell)
-.\packaging\windows\package.ps1 -Version 0.1.1 -BinDir target\release
+.\packaging\windows\package.ps1 -Version 0.1.0 -BinDir target\release
 ```
 
 ## Contributing & Security
