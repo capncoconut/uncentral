@@ -412,7 +412,12 @@ pub async fn try_show_live_status(paths: &AppPaths, as_json: bool) -> Result<boo
 }
 
 pub fn print_live_status(snap: &DaemonSnapshot) {
-    let active_seeds = snap.models.iter().filter(|m| m.seeding_enabled).count();
+    let active_seeds = snap
+        .models
+        .iter()
+        .filter(|m| m.seeding_enabled && m.magnet_uri.is_some())
+        .count();
+    let enabled_seeds = snap.models.iter().filter(|m| m.seeding_enabled).count();
     let verified_count = snap.models.iter().filter(|m| m.verified).count();
     println!("Uncentral Status (Headless Daemon Running)");
     println!(
@@ -457,11 +462,12 @@ pub fn print_live_status(snap: &DaemonSnapshot) {
         snap.total_connected_peers
     );
     println!(
-        "  Models:          {} seeding / {} detected ({} verified){}",
+        "  Models:          {} live / {} enabled / {} detected ({} verified){}",
         active_seeds,
+        enabled_seeds,
         snap.models.len(),
         verified_count,
-        if snap.scanning { " [scanning…]" } else { "" }
+        if snap.scanning { " [indexing…]" } else { "" }
     );
     println!(
         "  Shared (Month):  {} ({} total)",
@@ -538,8 +544,10 @@ pub async fn handle_models_command(
             for m in filtered {
                 let state_tag = if m.corrupted {
                     "QUARANTINED"
+                } else if m.seeding_enabled && m.magnet_uri.is_some() {
+                    "HOSTING"
                 } else if m.seeding_enabled {
-                    "SEEDING"
+                    "INDEXING"
                 } else {
                     "PAUSED"
                 };
@@ -547,8 +555,10 @@ pub async fn handle_models_command(
                     "MISMATCH"
                 } else if m.verified {
                     "verified"
-                } else {
+                } else if m.magnet_uri.is_some() {
                     "hashed"
+                } else {
+                    "pending"
                 };
                 println!(
                     "  [{:<11}] {} ({}) · {} · {} · {}",
@@ -965,8 +975,10 @@ pub async fn handle_watch_command(paths: &AppPaths, interval_secs: u64) -> Resul
                         for m in snapshot.models.iter().take(15) {
                             let st = if m.corrupted {
                                 "QUARANTINED"
+                            } else if m.seeding_enabled && m.magnet_uri.is_some() {
+                                "HOSTING"
                             } else if m.seeding_enabled {
-                                "SEEDING"
+                                "INDEXING"
                             } else {
                                 "PAUSED"
                             };
