@@ -19,6 +19,14 @@ env:
 
 jobs:
   package-macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            target: aarch64-apple-darwin
+          - arch: x86_64
+            target: x86_64-apple-darwin
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
@@ -30,8 +38,10 @@ jobs:
         run: npm ci && npm run build
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
+          targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-${{ matrix.arch }}
       - name: Resolve version
         id: meta
         run: |
@@ -40,29 +50,23 @@ jobs:
           else
             echo "version=${{ inputs.version || '0.1.0' }}" >> "$GITHUB_OUTPUT"
           fi
-      - name: Reproducible Release Build (arm64 & x86_64)
+      - name: Reproducible Release Build (${{ matrix.arch }})
         run: |
           HOME_DIR="${HOME:-/home}"
           CARGO_DIR="${CARGO_HOME:-$HOME_DIR/.cargo}"
           export RUSTFLAGS="--remap-path-prefix=${{ github.workspace }}=/src --remap-path-prefix=${CARGO_DIR}=/cargo --remap-path-prefix=${HOME_DIR}=/home"
-          cargo build --workspace --release --locked --target aarch64-apple-darwin
-          cargo build --workspace --release --locked --target x86_64-apple-darwin
-      - name: Package macOS Menu Bar Apps (.app + .dmg for arm64 & x86_64)
+          cargo build --workspace --release --locked --target ${{ matrix.target }}
+      - name: Package macOS Menu Bar App (.app + .dmg for ${{ matrix.arch }})
         run: |
           chmod +x packaging/macos/build-dmg.sh
           packaging/macos/build-dmg.sh \
             "${{ steps.meta.outputs.version }}" \
-            "target/aarch64-apple-darwin/release" \
-            "arm64" \
-            "dist"
-          packaging/macos/build-dmg.sh \
-            "${{ steps.meta.outputs.version }}" \
-            "target/x86_64-apple-darwin/release" \
-            "x86_64" \
+            "target/${{ matrix.target }}/release" \
+            "${{ matrix.arch }}" \
             "dist"
       - uses: actions/upload-artifact@v4
         with:
-          name: macos-all
+          name: macos-${{ matrix.arch }}
           path: |
             dist/*.dmg
             dist/*.app.tar.gz
