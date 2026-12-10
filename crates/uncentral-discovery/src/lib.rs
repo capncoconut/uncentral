@@ -7,6 +7,7 @@
 //! - Optional anonymized network-health counters using throwaway ephemeral keys
 
 pub mod nat;
+pub mod openface;
 pub mod p2p;
 pub mod pirateface;
 
@@ -30,6 +31,14 @@ use url::Url;
 
 /// Nostr NIP-94 File Metadata event kind.
 pub const KIND_NIP94_FILE_METADATA: u16 = 1063;
+/// Shared neutral Nostr NIP-94 topic tag for open-weight models (Uncentral <-> OpenFace interop).
+pub const TOPIC_OPENWEIGHTS_MODEL: &str = "openweights-model";
+/// Shared neutral Nostr NIP-94 topic tag for open datasets (Uncentral <-> OpenFace interop).
+pub const TOPIC_OPENWEIGHTS_DATASET: &str = "openweights-dataset";
+/// Legacy Uncentral-specific NIP-94 topic tag for models (kept for backwards compatibility).
+pub const TOPIC_UNCENTRAL_MODEL: &str = "uncentral-model";
+/// Legacy Uncentral-specific NIP-94 topic tag for datasets (kept for backwards compatibility).
+pub const TOPIC_UNCENTRAL_DATASET: &str = "uncentral-dataset";
 /// Nostr NIP-78 Application-Specific Data kind (for optional published contribution proofs / health).
 pub const KIND_NIP78_APP_DATA: u16 = 30078;
 /// mDNS service type for optional LAN catalog announcements.
@@ -150,11 +159,17 @@ pub struct CatalogListing {
     pub display_name: String,
     pub hf_repo_id: Option<String>,
     pub hf_revision: Option<String>,
+    #[serde(default)]
+    pub subset: Option<String>,
+    #[serde(default)]
+    pub is_dataset: bool,
     pub license: Option<String>,
     pub total_bytes: u64,
     pub infohash: HybridInfoHash,
     pub magnet_uri: String,
     pub web_seed_url: Option<String>,
+    #[serde(default)]
+    pub verified_hint: Option<String>,
     pub publisher_pubkey: String,
     pub published_at: i64,
 }
@@ -183,13 +198,14 @@ pub fn build_nip94_model_event(
     magnet_uri: &str,
 ) -> Result<NostrEvent, DiscoveryError> {
     let infohash = model.infohash.ok_or(DiscoveryError::InvalidKey)?;
-    let tag_topic = if model.is_dataset() {
-        "uncentral-dataset"
+    let (shared_topic, legacy_topic) = if model.is_dataset() {
+        (TOPIC_OPENWEIGHTS_DATASET, TOPIC_UNCENTRAL_DATASET)
     } else {
-        "uncentral-model"
+        (TOPIC_OPENWEIGHTS_MODEL, TOPIC_UNCENTRAL_MODEL)
     };
     let mut tags = vec![
-        vec![String::from("t"), String::from(tag_topic)],
+        vec![String::from("t"), String::from(shared_topic)],
+        vec![String::from("t"), String::from(legacy_topic)],
         vec![
             String::from("asset"),
             String::from(if model.is_dataset() {
@@ -273,15 +289,31 @@ pub fn parse_and_verify_nip94_listing(
         .unwrap_or("Unknown model")
         .to_owned();
 
+    let is_dataset = event.tag_value("asset") == Some("dataset")
+        || event.tags.iter().any(|t| {
+            t.first().map(String::as_str) == Some("t")
+                && matches!(
+                    t.get(1).map(String::as_str),
+                    Some(TOPIC_OPENWEIGHTS_DATASET | TOPIC_UNCENTRAL_DATASET)
+                )
+        });
+    let verified_hint = event
+        .tag_value("verified")
+        .filter(|v| matches!(*v, "hf-sha256" | "openface-witness"))
+        .map(str::to_owned);
+
     Ok(CatalogListing {
         display_name,
         hf_repo_id: event.tag_value("repo").map(str::to_owned),
         hf_revision: event.tag_value("rev").map(str::to_owned),
+        subset: event.tag_value("subset").map(str::to_owned),
+        is_dataset,
         license: event.tag_value("license").map(str::to_owned),
         total_bytes,
         infohash,
         magnet_uri,
         web_seed_url: event.tag_value("url").and_then(sanitize_public_https_url),
+        verified_hint,
         publisher_pubkey: event.pubkey.clone(),
         published_at: event.created_at,
     })
@@ -291,7 +323,7 @@ fn is_strict_lower_hex(s: &str, expected_len: usize) -> bool {
     s.len() == expected_len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn sanitize_public_https_url(raw: &str) -> Option<String> {
+pub(crate) fn sanitize_public_https_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
         return None;
@@ -316,6 +348,25 @@ fn sanitize_public_https_url(raw: &str) -> Option<String> {
         _ => {}
     }
     Some(parsed.to_string())
+}
+
+/// Extracts and sanitizes BEP-19 `ws=` web-seed URLs from a `magnet:` URI (strictly public HTTPS,
+/// no userinfo, no private/loopback/link-local SSRF targets).
+pub fn parse_magnet_web_seeds(magnet: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(url) = Url::parse(magnet)
+        && url.scheme() == "magnet"
+    {
+        for (k, v) in url.query_pairs() {
+            if k == "ws"
+                && let Some(clean) = sanitize_public_https_url(&v)
+                && !out.contains(&clean)
+            {
+                out.push(clean);
+            }
+        }
+    }
+    out
 }
 
 /// Extracts v1/v2 infohashes from any standard or Pirate Face magnet URI (`magnet:` scheme only).
@@ -401,7 +452,12 @@ pub async fn fetch_catalog_from_relay(
         sub_id,
         {
             "kinds": [KIND_NIP94_FILE_METADATA],
-            "#t": ["uncentral-model"],
+            "#t": [
+                TOPIC_OPENWEIGHTS_MODEL,
+                TOPIC_OPENWEIGHTS_DATASET,
+                TOPIC_UNCENTRAL_MODEL,
+                TOPIC_UNCENTRAL_DATASET
+            ],
             "limit": limit
         }
     ]))?;

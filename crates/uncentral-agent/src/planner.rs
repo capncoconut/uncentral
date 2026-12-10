@@ -18,9 +18,14 @@ use uncentral_cache_writer::{
 };
 use uncentral_core::{AppConfig, NetworkMode, SeedingStrength, StealthConfig, format_bytes_human};
 use uncentral_crypto::LocalIdentity;
-use uncentral_discovery::p2p::download_from_peers;
+use uncentral_discovery::openface::{
+    OpenFaceListing, fetch_openface_torrent, lookup_openface_listing,
+};
+use uncentral_discovery::p2p::{PeerMetadata, download_from_peers};
 use uncentral_discovery::pirateface::{fetch_pirateface_torrent, lookup_pirateface_listing};
-use uncentral_discovery::{fetch_catalog_from_relay, parse_magnet_infohashes};
+use uncentral_discovery::{
+    fetch_catalog_from_relay, parse_magnet_infohashes, parse_magnet_web_seeds,
+};
 use uncentral_hasher::{
     TorrentProfile, apply_official_sha256_map, fetch_hf_official_sha256_map_for_kind,
     hash_and_verify_model, synthesize_hybrid_torrent_with_options,
@@ -753,7 +758,13 @@ async fn run_ensure_model(
         }));
     }
 
-    // Check Pirate Face fail-open for live swarm metadata & offline SHA-256 digests (models).
+    // Check OpenFace (models + datasets, read-only, pinned Ed25519 witnesses) and Pirate Face
+    // (models) fail-open for existing compatible swarms & verified SHA-256 manifests.
+    let of_listing =
+        lookup_openface_listing(&spec.repo_id, spec.dataset, None, &config.network_mode)
+            .await
+            .ok()
+            .flatten();
     let pf_listing = if spec.dataset {
         None
     } else {
@@ -818,15 +829,43 @@ async fn run_ensure_model(
                 "infohash": pf.hybrid_infohash().map(|h| h.canonical_id()),
                 "magnet": pf.magnet,
             })),
+            "openface_match": of_listing.as_ref().map(|of| json!({
+                "seeder_count": of.seeder_count,
+                "health": of.health,
+                "verified_pinned_witnesses": of.manifest.verified_pinned_witness_count(),
+                "infohash": of.manifest.hybrid_infohash().map(|h| h.canonical_id()),
+                "magnet": of.manifest.magnet_uri,
+            })),
         })),
         Err(hf_err) => {
-            // Attempt automatic decentralized P2P fallback (Pirate Face -> Nostr NIP-94 -> DHT/LSD/ut_metadata)
-            let mut fallback_magnet: Option<String> =
-                pf_listing.as_ref().and_then(|pf| pf.magnet.clone());
+            // Attempt automatic decentralized P2P fallback:
+            // OpenFace (pinned witness verified, models + datasets) -> Pirate Face (models) -> Nostr NIP-94
+            let mut fallback_magnet: Option<String> = None;
             let mut prebuilt_torrent: Option<Vec<u8>> = None;
 
-            if let Some(ref pf) = pf_listing {
+            if let Some(ref of) = of_listing
+                && of.manifest.verified_pinned_witness_count() > 0
+            {
+                fallback_magnet = Some(of.manifest.magnet_uri.clone());
+                prebuilt_torrent = fetch_openface_torrent(of, &config.network_mode)
+                    .await
+                    .ok()
+                    .flatten();
+            }
+            if fallback_magnet.is_none()
+                && let Some(ref pf) = pf_listing
+            {
+                fallback_magnet.clone_from(&pf.magnet);
                 prebuilt_torrent = fetch_pirateface_torrent(pf, &config.network_mode)
+                    .await
+                    .ok()
+                    .flatten();
+            }
+            if fallback_magnet.is_none()
+                && let Some(ref of) = of_listing
+            {
+                fallback_magnet = Some(of.manifest.magnet_uri.clone());
+                prebuilt_torrent = fetch_openface_torrent(of, &config.network_mode)
                     .await
                     .ok()
                     .flatten();
@@ -1117,6 +1156,24 @@ pub async fn download_to_real_hf_cache(
     download_to_real_hf_cache_for_kind(repo_id, rev, false, paths, config).await
 }
 
+fn build_planner_http_client(network_mode: &NetworkMode) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(300))
+        .referer(false)
+        .user_agent(if network_mode.is_stealth() {
+            "Mozilla/5.0"
+        } else {
+            "Uncentral/0.1"
+        });
+    if let Some(proxy_url) = network_mode
+        .stealth_socks5h_proxy()
+        .map_err(|e| anyhow::anyhow!("{e} (fail-closed: refusing direct download)"))?
+    {
+        builder = builder.no_proxy().proxy(reqwest::Proxy::all(&proxy_url)?);
+    }
+    Ok(builder.build()?)
+}
+
 /// Downloads either a Hugging Face model (`is_dataset = false`) or pure-data dataset
 /// (`is_dataset = true`, enforced by `dataset_guard` pre- and post-download) into the native HF cache.
 pub async fn download_to_real_hf_cache_for_kind(
@@ -1126,22 +1183,7 @@ pub async fn download_to_real_hf_cache_for_kind(
     paths: &AppPaths,
     config: &AppConfig,
 ) -> Result<PathBuf> {
-    let mut builder = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(300))
-        .referer(false)
-        .user_agent(if config.network_mode.is_stealth() {
-            "Mozilla/5.0"
-        } else {
-            "Uncentral/0.1"
-        });
-    if let Some(proxy_url) = config
-        .network_mode
-        .stealth_socks5h_proxy()
-        .map_err(|e| anyhow::anyhow!("{e} (fail-closed: refusing direct Hugging Face download)"))?
-    {
-        builder = builder.no_proxy().proxy(reqwest::Proxy::all(&proxy_url)?);
-    }
-    let client = builder.build()?;
+    let client = build_planner_http_client(&config.network_mode)?;
 
     let repo_parts: Vec<&str> = repo_id.split('/').collect();
     if repo_parts.len() != 2
@@ -1263,7 +1305,7 @@ pub async fn download_magnet_to_hf_cache(
         .join(format!("p2p-{}", repo_id.replace('/', "--")));
     let _ = tokio::fs::remove_dir_all(&staging).await;
 
-    let swarm = download_from_peers(
+    let staged: Vec<StagedFile> = match download_from_peers(
         infohash,
         seed_peers,
         prebuilt_torrent,
@@ -1271,18 +1313,40 @@ pub async fn download_magnet_to_hf_cache(
         is_dataset,
         &config.network_mode,
     )
-    .await?;
-
-    let staged: Vec<StagedFile> = swarm
-        .files
-        .into_iter()
-        .map(|f| StagedFile {
-            relative_path: f.relative_path,
-            staged_path: f.staged_path,
-            expected_sha256: Some(f.sha256_hex),
-            is_lfs: f.size_bytes >= 1024 * 1024,
-        })
-        .collect();
+    .await
+    {
+        Ok(swarm) => swarm
+            .files
+            .into_iter()
+            .map(|f| StagedFile {
+                relative_path: f.relative_path,
+                staged_path: f.staged_path,
+                expected_sha256: Some(f.sha256_hex),
+                is_lfs: f.size_bytes >= 1024 * 1024,
+            })
+            .collect(),
+        Err(p2p_err) => {
+            // BEP-19 `ws=` web-seed fallback when 0 P2P peers are reachable (strictly sanitized
+            // public HTTPS web seeds, Stealth `socks5h://` fail-closed, full dataset_guard).
+            let ws_urls = parse_magnet_web_seeds(magnet_uri);
+            if ws_urls.is_empty() {
+                return Err(p2p_err.into());
+            }
+            download_magnet_via_web_seeds(
+                infohash,
+                &ws_urls,
+                repo_id,
+                is_dataset,
+                prebuilt_torrent,
+                &staging,
+                config,
+            )
+            .await
+            .with_context(|| {
+                format!("P2P swarm failed ({p2p_err}) and BEP-19 ws= web-seed fallback also failed")
+            })?
+        }
+    };
 
     let hub_dir = default_hf_hub_cache_dir();
     let snap = if is_dataset {
@@ -1292,6 +1356,127 @@ pub async fn download_magnet_to_hf_cache(
     };
     let _ = tokio::fs::remove_dir_all(&staging).await;
     Ok(snap)
+}
+
+/// Fallback BEP-19 `ws=` web-seed downloader invoked by [`download_magnet_to_hf_cache`] when
+/// zero BitTorrent peers respond. Resolves the file list from `prebuilt_torrent` or a matching
+/// OpenFace manifest, enforces pre- and post-download `dataset_guard` for datasets, and verifies
+/// SHA-256 digests when present.
+async fn download_magnet_via_web_seeds(
+    expected_infohash: uncentral_core::HybridInfoHash,
+    magnet_web_seeds: &[String],
+    repo_id: &str,
+    is_dataset: bool,
+    prebuilt_torrent: Option<&[u8]>,
+    staging: &std::path::Path,
+    config: &AppConfig,
+) -> Result<Vec<StagedFile>> {
+    // (relative_path, size_bytes, optional_expected_sha256)
+    let mut file_plan: Vec<(String, u64, Option<String>)> = Vec::new();
+    let mut all_seeds: Vec<String> = magnet_web_seeds.to_vec();
+
+    // 1. Prefer verified prebuilt `.torrent` file list if available
+    if let Some(torrent_bytes) = prebuilt_torrent
+        && let Some(info_bytes) = uncentral_hasher::extract_raw_info_bytes(torrent_bytes)
+        && let Ok(meta) = PeerMetadata::from_verified_info_bytes(info_bytes, expected_infohash)
+    {
+        meta.validate_pre_download(is_dataset)?;
+        for f in meta.files.into_iter().filter(|f| !f.is_padding) {
+            file_plan.push((f.relative_path, f.length, None));
+        }
+    }
+
+    // 2. Supplement or populate file list + official SHA-256 digests from a matching OpenFace manifest
+    if let Ok(Some(of)) =
+        lookup_openface_listing(repo_id, is_dataset, None, &config.network_mode).await
+        && openface_matches_infohash(&of, expected_infohash)
+    {
+        for ws in of.manifest.safe_web_seeds() {
+            if !all_seeds.contains(&ws) {
+                all_seeds.push(ws);
+            }
+        }
+        if file_plan.is_empty() {
+            for f in &of.manifest.files {
+                let sz = u64::try_from(f.size_bytes).unwrap_or(0);
+                let sha = (!f.sha256.is_empty()).then(|| f.sha256.clone());
+                file_plan.push((f.path.clone(), sz, sha));
+            }
+        } else {
+            for (rel, _, sha_slot) in &mut file_plan {
+                if sha_slot.is_none()
+                    && let Some(hit) = of.manifest.files.iter().find(|f| f.path == *rel)
+                    && !hit.sha256.is_empty()
+                {
+                    *sha_slot = Some(hit.sha256.clone());
+                }
+            }
+        }
+    }
+
+    if file_plan.is_empty() {
+        bail!("no verified file manifest available for BEP-19 ws= web-seed fallback");
+    }
+    if is_dataset {
+        let rels: Vec<String> = file_plan.iter().map(|(p, _, _)| p.clone()).collect();
+        validate_torrent_file_list_for_dataset(&rels).map_err(|reason| {
+            anyhow::anyhow!("dataset safety guard blocked ws= fallback: {reason}")
+        })?;
+    }
+
+    let client = build_planner_http_client(&config.network_mode)?;
+    tokio::fs::create_dir_all(staging).await?;
+    let mut staged = Vec::with_capacity(file_plan.len());
+
+    for (rel, size_bytes, expected_sha) in file_plan {
+        let clean_rel = validate_remote_rel_path(&rel)?;
+        let url_rel = clean_rel.to_string_lossy().replace('\\', "/");
+        let dest = staging.join(&clean_rel);
+
+        let mut last_err: Option<anyhow::Error> = None;
+        let mut ok = false;
+        for base in &all_seeds {
+            let dl_url = format!("{}/{}", base.trim_end_matches('/'), url_rel);
+            match download_file_streaming(&client, &dl_url, &dest, size_bytes).await {
+                Ok(()) => {
+                    ok = true;
+                    break;
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                }
+            }
+        }
+        if !ok {
+            return Err(last_err.unwrap_or_else(|| {
+                anyhow::anyhow!("all BEP-19 ws= web seeds failed for '{url_rel}'")
+            }));
+        }
+        if is_dataset && let Err(reason) = validate_dataset_file_on_disk(&url_rel, &dest) {
+            let _ = tokio::fs::remove_file(&dest).await;
+            bail!("blocked unsafe dataset file '{url_rel}' from ws= web seed: {reason}");
+        }
+        staged.push(StagedFile {
+            relative_path: url_rel,
+            staged_path: dest,
+            expected_sha256: expected_sha,
+            is_lfs: size_bytes >= 1024 * 1024,
+        });
+    }
+
+    Ok(staged)
+}
+
+fn openface_matches_infohash(
+    of: &OpenFaceListing,
+    expected: uncentral_core::HybridInfoHash,
+) -> bool {
+    let Some(actual) = of.manifest.hybrid_infohash() else {
+        return false;
+    };
+    let v1_ok = expected.v1.is_some() && expected.v1 == actual.v1;
+    let v2_ok = expected.v2.is_some() && expected.v2 == actual.v2;
+    v1_ok || v2_ok
 }
 
 /// Resolves a repository on behalf of the local `HF_ENDPOINT` mirror server: checks local cache
@@ -1333,6 +1518,11 @@ pub async fn ensure_model_for_mirror(
         }));
     }
 
+    let of_listing =
+        lookup_openface_listing(&spec.repo_id, spec.dataset, None, &config.network_mode)
+            .await
+            .ok()
+            .flatten();
     let pf_listing = if spec.dataset {
         None
     } else {
@@ -1341,18 +1531,36 @@ pub async fn ensure_model_for_mirror(
             .ok()
             .flatten()
     };
-    let mut fallback_magnet = spec
-        .magnet
-        .clone()
-        .or_else(|| pf_listing.as_ref().and_then(|pf| pf.magnet.clone()));
-    let prebuilt = if let Some(ref pf) = pf_listing {
-        fetch_pirateface_torrent(pf, &config.network_mode)
+    let mut fallback_magnet = spec.magnet.clone();
+    let mut prebuilt: Option<Vec<u8>> = None;
+    if fallback_magnet.is_none()
+        && let Some(ref of) = of_listing
+        && of.manifest.verified_pinned_witness_count() > 0
+    {
+        fallback_magnet = Some(of.manifest.magnet_uri.clone());
+        prebuilt = fetch_openface_torrent(of, &config.network_mode)
             .await
             .ok()
-            .flatten()
-    } else {
-        None
-    };
+            .flatten();
+    }
+    if fallback_magnet.is_none()
+        && let Some(ref pf) = pf_listing
+    {
+        fallback_magnet = pf.magnet.clone();
+        prebuilt = fetch_pirateface_torrent(pf, &config.network_mode)
+            .await
+            .ok()
+            .flatten();
+    }
+    if fallback_magnet.is_none()
+        && let Some(ref of) = of_listing
+    {
+        fallback_magnet = Some(of.manifest.magnet_uri.clone());
+        prebuilt = fetch_openface_torrent(of, &config.network_mode)
+            .await
+            .ok()
+            .flatten();
+    }
 
     if fallback_magnet.is_none() {
         for relay in &config.nostr_relays {

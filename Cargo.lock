@@ -5188,6 +5188,7 @@ version = "0.1.3"
 dependencies = [
  "blake3",
  "chrono",
+ "ed25519-dalek",
  "futures-util",
  "hex",
  "k256",

@@ -16,9 +16,11 @@ use uncentral_agent::mcp::serve_streams;
 use uncentral_agent::publish::{PublishOptions, publish_local_asset};
 use uncentral_core::AppConfig;
 use uncentral_crypto::{LocalIdentity, MasterKey};
+use uncentral_discovery::openface::{OPENFACE_API_BASE, OpenFaceAttestation, OpenFaceListing};
 use uncentral_discovery::pirateface::{PIRATEFACE_API_BASE, PirateFaceListing};
 use uncentral_discovery::{
-    KIND_NIP94_FILE_METADATA, NostrEvent, parse_and_verify_nip94_listing, parse_magnet_infohashes,
+    KIND_NIP94_FILE_METADATA, NostrEvent, TOPIC_OPENWEIGHTS_DATASET,
+    parse_and_verify_nip94_listing, parse_magnet_infohashes, parse_magnet_web_seeds,
 };
 use uncentral_hasher::bencode::BencodeValue;
 use uncentral_license::detect_model_license;
@@ -742,6 +744,269 @@ impl Test for DiscoveryLeaderboardTest {
             }
             IntegrityAction::LeaderboardCaseConfusionSybil => {
                 expect_eq!("leaderboard-case-sybil-deduped", rep.count, 1);
+            }
+        }
+        Ok(())
+    }
+}
+
+// ============================================================================
+// Model 15: openface-interop
+// ============================================================================
+
+const OPENFACE_QWEN3_FIXTURE: &str = r#"{
+    "manifest": {
+        "schema_version": "openface.manifest.v1",
+        "repo_id": "Qwen/Qwen3-0.6B-FP8",
+        "repo_type": "model",
+        "revision": "e5be08033360965ceca7b0ffd72d521a51331ce0",
+        "upstream_url": "https://huggingface.co/Qwen/Qwen3-0.6B-FP8",
+        "license": "apache-2.0",
+        "tier": 0,
+        "tags": ["transformers","safetensors","qwen3","text-generation","conversational","arxiv:2505.09388","base_model:Qwen/Qwen3-0.6B","base_model:quantized:Qwen/Qwen3-0.6B","license:apache-2.0","text-generation-inference","endpoints_compatible","fp8","region:us"],
+        "summary": "Compact 0.6B FP8 Apache-2.0 model with dual thinking/non-thinking modes for on-device & edge AI.",
+        "total_size_bytes": 1078885538,
+        "piece_length": 4194304,
+        "infohash_v1": "8a1119f0a8d10b3985c22ad66bf74b6f2944e9e8",
+        "infohash_v2": "395ac0c66a6532ba8a6e2b9c733f8067b4288396aacca9cb6de10d2456754731",
+        "magnet_uri": "magnet:?xt=urn:btmh:1220395ac0c66a6532ba8a6e2b9c733f8067b4288396aacca9cb6de10d2456754731&xt=urn:btih:8a1119f0a8d10b3985c22ad66bf74b6f2944e9e8&dn=Qwen--Qwen3-0.6B-FP8%40e5be08033360&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce&tr=udp%3A%2F%2Fopen.stealth.si%3A80%2Fannounce&tr=udp%3A%2F%2Ftracker.torrent.eu.org%3A451%2Fannounce&tr=udp%3A%2F%2Fexodus.desync.com%3A6969%2Fannounce&ws=https%3A%2F%2Fopenface.co%2Fws%2Fmodel%2FQwen%2FQwen3-0.6B-FP8%2Fe5be08033360965ceca7b0ffd72d521a51331ce0%2F&ws=https%3A%2F%2Fhuggingface.co%2FQwen%2FQwen3-0.6B-FP8%2Fresolve%2Fe5be08033360965ceca7b0ffd72d521a51331ce0%2F",
+        "webseeds": [
+            "https://openface.co/ws/model/Qwen/Qwen3-0.6B-FP8/e5be08033360965ceca7b0ffd72d521a51331ce0/",
+            "https://huggingface.co/Qwen/Qwen3-0.6B-FP8/resolve/e5be08033360965ceca7b0ffd72d521a51331ce0/"
+        ],
+        "trackers": [
+            "udp://tracker.opentrackr.org:1337/announce",
+            "udp://open.stealth.si:80/announce",
+            "udp://tracker.torrent.eu.org:451/announce",
+            "udp://exodus.desync.com:6969/announce"
+        ],
+        "files": [
+            {"path":".gitattributes","size_bytes":1570,"sha256":"34448b82c17d60fec9b65b1f093c115ddbaadc04beb1b0140b6bfed2e012a930","pieces_root":"34448b82c17d60fec9b65b1f093c115ddbaadc04beb1b0140b6bfed2e012a930","format":"gitattributes"},
+            {"path":"LICENSE","size_bytes":11343,"sha256":"832dd9e00a68dd83b3c3fb9f5588dad7dcf337a0db50f7d9483f310cd292e92e","pieces_root":"832dd9e00a68dd83b3c3fb9f5588dad7dcf337a0db50f7d9483f310cd292e92e","format":"raw"},
+            {"path":"README.md","size_bytes":14794,"sha256":"3d104161549f782e12c9da63af44d1d898a090b7c0a1a0bcb53ce69569ee0d4b","pieces_root":"3d104161549f782e12c9da63af44d1d898a090b7c0a1a0bcb53ce69569ee0d4b","format":"md"},
+            {"path":"config.json","size_bytes":894,"sha256":"06cfd761f687dc74c366a546949c2896b18854a647dac9ea6e43b849d57dbd47","pieces_root":"06cfd761f687dc74c366a546949c2896b18854a647dac9ea6e43b849d57dbd47","format":"json"},
+            {"path":"generation_config.json","size_bytes":121,"sha256":"540b03fee8f853896e3bae7fa06f2d540360eba69b63ce1815d55e539214bd9b","pieces_root":"540b03fee8f853896e3bae7fa06f2d540360eba69b63ce1815d55e539214bd9b","format":"json"},
+            {"path":"merges.txt","size_bytes":1671853,"sha256":"8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5","pieces_root":"45381a086043ee0aa8cca575bc98cc12c1decd8bef1e6744c4bd2861e7d612b0","format":"txt"},
+            {"path":"model.safetensors","size_bytes":1062975744,"sha256":"0ea0df1b2e16e0039d33f7381a47a157735963ac201e9dc4780be174a2283510","pieces_root":"650566066f181d8b7d4ebf62552a36c90787a72b53e0f98df4b488b04657ce84","format":"safetensors"},
+            {"path":"tokenizer.json","size_bytes":11422654,"sha256":"aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4","pieces_root":"34a9f64ac43f1ca06b13d7aa60e48bb27d108a12f56b77766d79797c4fe76907","format":"json"},
+            {"path":"tokenizer_config.json","size_bytes":9732,"sha256":"d5d09f07b48c3086c508b30d1c9114bd1189145b74e982a265350c923acd8101","pieces_root":"d5d09f07b48c3086c508b30d1c9114bd1189145b74e982a265350c923acd8101","format":"json"},
+            {"path":"vocab.json","size_bytes":2776833,"sha256":"ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910","pieces_root":"802efa71898c48ac374d63113632584cb62978440b3f96112cbb6d57ab633e96","format":"json"}
+        ],
+        "security": {
+            "status": "safe",
+            "has_pickle_files": false,
+            "notes": "No pickle-based executable weight files detected."
+        },
+        "attestations": [
+            {
+                "witness_id": "openface-witness-1",
+                "public_key_hex": "61c4c7ba48d414f6a3b191271d2e08e8ab2bfb9a7b22bc3e12c047838c0c0837",
+                "signature_hex": "ce1daf821828ee34052bdcafe24cc761f2e2b26a4463b3bbb95acdf890aec4fd910ed1927cff669e9b76e2036077eb94b83536f66cf1afaf6f4be677e252dc05",
+                "signed_at": "2026-12-10T14:08:46Z"
+            }
+        ],
+        "created_at": "2026-12-10T14:08:46Z"
+    },
+    "seeder_count": 1,
+    "health": "endangered",
+    "verified_witnesses": 1,
+    "has_torrent_blob": true
+}"#;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum OpenFaceAction {
+    VerifyRealGoWitness,
+    RejectTamperedFileHash,
+    DedupeCaseWitnessSybil,
+    RejectTraversalTorrentInfohash,
+    SanitizeMagnetWebSeeds,
+    ParseSharedOpenWeightsNip94,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OpenFaceReply {
+    pub count: usize,
+    pub ok: bool,
+}
+
+pub struct OpenFaceHost;
+
+impl Host for OpenFaceHost {
+    type App = ();
+    type Action = OpenFaceAction;
+    type Reply = OpenFaceReply;
+    type Snap = ();
+
+    fn open(&self, _ctx: &HostCtx) -> Result<(), Failure> {
+        Ok(())
+    }
+
+    fn act(
+        &self,
+        _app: &mut (),
+        action: OpenFaceAction,
+        _ctx: &HostCtx,
+    ) -> Result<OpenFaceReply, Failure> {
+        let rep = match action {
+            OpenFaceAction::VerifyRealGoWitness => {
+                let listing: OpenFaceListing =
+                    serde_json::from_str(OPENFACE_QWEN3_FIXTURE).unwrap();
+                OpenFaceReply {
+                    count: listing.manifest.verified_pinned_witness_count(),
+                    ok: true,
+                }
+            }
+            OpenFaceAction::RejectTamperedFileHash => {
+                let mut listing: OpenFaceListing =
+                    serde_json::from_str(OPENFACE_QWEN3_FIXTURE).unwrap();
+                listing.manifest.files[6].sha256 = "f".repeat(64);
+                OpenFaceReply {
+                    count: listing.manifest.verified_pinned_witness_count(),
+                    ok: true,
+                }
+            }
+            OpenFaceAction::DedupeCaseWitnessSybil => {
+                let mut listing: OpenFaceListing =
+                    serde_json::from_str(OPENFACE_QWEN3_FIXTURE).unwrap();
+                let mut dup: OpenFaceAttestation = listing.manifest.attestations[0].clone();
+                dup.public_key_hex = dup.public_key_hex.to_ascii_uppercase();
+                listing.manifest.attestations.push(dup);
+                OpenFaceReply {
+                    count: listing.manifest.verified_pinned_witness_count(),
+                    ok: true,
+                }
+            }
+            OpenFaceAction::RejectTraversalTorrentInfohash => {
+                let mut listing: OpenFaceListing =
+                    serde_json::from_str(OPENFACE_QWEN3_FIXTURE).unwrap();
+                listing.manifest.infohash_v2 = String::from("../../etc/passwd");
+                OpenFaceReply {
+                    count: 0,
+                    ok: listing.torrent_url(OPENFACE_API_BASE).is_none(),
+                }
+            }
+            OpenFaceAction::SanitizeMagnetWebSeeds => {
+                let magnet = "magnet:?xt=urn:btih:8a1119f0a8d10b3985c22ad66bf74b6f2944e9e8\
+                    &ws=http%3A%2F%2F169.254.169.254%2Flatest%2Fmeta-data%2F\
+                    &ws=https%3A%2F%2Fuser%3Apass%40evil.example%2F\
+                    &ws=https%3A%2F%2F127.0.0.1%3A7869%2F\
+                    &ws=https%3A%2F%2Fopenface.co%2Fws%2Fmodel%2FQwen%2FQwen3-0.6B-FP8%2Fabc%2F";
+                let seeds = parse_magnet_web_seeds(magnet);
+                OpenFaceReply {
+                    count: seeds.len(),
+                    ok: seeds
+                        == vec![String::from(
+                            "https://openface.co/ws/model/Qwen/Qwen3-0.6B-FP8/abc/",
+                        )],
+                }
+            }
+            OpenFaceAction::ParseSharedOpenWeightsNip94 => {
+                let seed = [0x66u8; 32];
+                let ev = NostrEvent::sign_new(
+                    &seed,
+                    1_765_400_000,
+                    KIND_NIP94_FILE_METADATA,
+                    vec![
+                        vec![String::from("t"), String::from(TOPIC_OPENWEIGHTS_DATASET)],
+                        vec![String::from("asset"), String::from("dataset")],
+                        vec![
+                            String::from("magnet"),
+                            format!("magnet:?xt=urn:btmh:1220{}", "33".repeat(32)),
+                        ],
+                        vec![String::from("repo"), String::from("open/corpus")],
+                        vec![String::from("subset"), String::from("eng_Latn-p001-of-004")],
+                        vec![String::from("verified"), String::from("openface-witness")],
+                        vec![
+                            String::from("url"),
+                            String::from("https://openface.co/ws/dataset/open/corpus/rev/"),
+                        ],
+                    ],
+                    String::new(),
+                )
+                .unwrap();
+                let parsed = parse_and_verify_nip94_listing(&ev).unwrap();
+                OpenFaceReply {
+                    count: 1,
+                    ok: parsed.is_dataset
+                        && parsed.subset.as_deref() == Some("eng_Latn-p001-of-004")
+                        && parsed.verified_hint.as_deref() == Some("openface-witness"),
+                }
+            }
+        };
+        Ok(rep)
+    }
+}
+
+pub struct OpenFaceInteropTest;
+
+impl Test for OpenFaceInteropTest {
+    type State = ();
+    type Action = OpenFaceAction;
+
+    fn info(&self) -> TestInfo {
+        TestInfo {
+            id: "openface-interop".to_owned(),
+            description: Some(
+                "OpenFace pinned Ed25519 witness parity, SSRF-safe ws= magnets, and shared openweights-* NIP-94 interop"
+                    .to_owned(),
+            ),
+            max_steps: Some(8),
+            bug: None,
+            services: None,
+            hosts: vec!["openface".to_owned()],
+            concurrency: None,
+            allow_pending: None,
+            processes: None,
+        }
+    }
+
+    fn hosts(&self) -> Hosts {
+        Hosts::new().host("openface", OpenFaceHost)
+    }
+
+    fn state(&self) {}
+
+    fn choices(&self, _w: &World<'_, ()>) -> Vec<Choice<OpenFaceAction>> {
+        vec![
+            Choice::exact(OpenFaceAction::VerifyRealGoWitness),
+            Choice::exact(OpenFaceAction::RejectTamperedFileHash),
+            Choice::exact(OpenFaceAction::DedupeCaseWitnessSybil),
+            Choice::exact(OpenFaceAction::RejectTraversalTorrentInfohash),
+            Choice::exact(OpenFaceAction::SanitizeMagnetWebSeeds),
+            Choice::exact(OpenFaceAction::ParseSharedOpenWeightsNip94),
+        ]
+    }
+
+    fn act(&self, w: &mut World<'_, ()>, action: OpenFaceAction) -> Result<(), Failure> {
+        w.send("openface", action);
+        Ok(())
+    }
+
+    fn reply(&self, _w: &mut World<'_, ()>, sent: &Sent, reply: Value) -> Result<(), Failure> {
+        let rep: OpenFaceReply = serde_json::from_value(reply)
+            .map_err(|e| Failure::assert("decode-openface", e.to_string()))?;
+        let action: OpenFaceAction = serde_json::from_value(sent.action.clone())
+            .map_err(|e| Failure::assert("decode-action", e.to_string()))?;
+
+        match action {
+            OpenFaceAction::VerifyRealGoWitness => {
+                expect_eq!("openface-real-go-witness-verified", rep.count, 1);
+            }
+            OpenFaceAction::RejectTamperedFileHash => {
+                expect_eq!("openface-tampered-manifest-rejected", rep.count, 0);
+            }
+            OpenFaceAction::DedupeCaseWitnessSybil => {
+                expect_eq!("openface-witness-case-sybil-deduped", rep.count, 1);
+            }
+            OpenFaceAction::RejectTraversalTorrentInfohash => {
+                expect_eq!("openface-traversal-infohash-rejected", rep.ok, true);
+            }
+            OpenFaceAction::SanitizeMagnetWebSeeds => {
+                expect_eq!("magnet-ws-sanitized", rep.ok, true);
+                expect_eq!("magnet-ws-count", rep.count, 1);
+            }
+            OpenFaceAction::ParseSharedOpenWeightsNip94 => {
+                expect_eq!("shared-openweights-nip94-interop", rep.ok, true);
             }
         }
         Ok(())
