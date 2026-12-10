@@ -1,0 +1,138 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/uncentral-core",
+    "crates/uncentral-crypto",
+    "crates/uncentral-storage",
+    "crates/uncentral-license",
+    "crates/uncentral-scanner",
+    "crates/uncentral-hasher",
+    "crates/uncentral-cache-writer",
+    "crates/uncentral-adaptive",
+    "crates/uncentral-points",
+    "crates/uncentral-discovery",
+    "crates/uncentral-platform",
+    "crates/uncentral-ipc",
+    "crates/uncentral-torrent-api",
+    "crates/uncentral-libtorrent-sys",
+    "crates/uncentral-updater",
+    "crates/uncentral-agent",
+    "apps/uncentral-seeder",
+    "apps/uncentral-tray",
+    "apps/uncentral-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+cast_precision_loss = "allow"
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+cast_possible_wrap = "allow"
+must_use_candidate = "allow"
+return_self_not_must_use = "allow"
+struct_excessive_bools = "allow"
+too_many_lines = "allow"
+doc_markdown = "allow"
+
+[workspace.dependencies]
+# Internal workspace crates
+uncentral-core = { path = "crates/uncentral-core" }
+uncentral-crypto = { path = "crates/uncentral-crypto" }
+uncentral-storage = { path = "crates/uncentral-storage" }
+uncentral-license = { path = "crates/uncentral-license" }
+uncentral-scanner = { path = "crates/uncentral-scanner" }
+uncentral-hasher = { path = "crates/uncentral-hasher" }
+uncentral-cache-writer = { path = "crates/uncentral-cache-writer" }
+uncentral-adaptive = { path = "crates/uncentral-adaptive" }
+uncentral-points = { path = "crates/uncentral-points" }
+uncentral-discovery = { path = "crates/uncentral-discovery" }
+uncentral-platform = { path = "crates/uncentral-platform" }
+uncentral-ipc = { path = "crates/uncentral-ipc" }
+uncentral-torrent-api = { path = "crates/uncentral-torrent-api" }
+uncentral-libtorrent-sys = { path = "crates/uncentral-libtorrent-sys" }
+uncentral-updater = { path = "crates/uncentral-updater" }
+uncentral-agent = { path = "crates/uncentral-agent" }
+
+# Async & networking
+tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util", "io-std", "process", "signal", "fs"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "socks", "stream"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+tokio-socks = "0.5"
+futures-util = "0.3"
+url = "2.5"
+mdns-sd = "0.13"
+
+# Serialization & CLI
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+ciborium = "0.2"
+clap = { version = "4.5", features = ["derive"] }
+
+# Crypto & hashing
+blake3 = { version = "1.8", features = ["rayon"] }
+sha1 = "0.10"
+sha2 = "0.10"
+ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+k256 = { version = "0.13", features = ["schnorr", "ecdsa"] }
+chacha20poly1305 = "0.10"
+hkdf = "0.12"
+zeroize = { version = "1.8", features = ["derive"] }
+rand = "0.8"
+hex = "0.4"
+subtle = "2.6"
+
+# Storage, FS, OS & UI
+rusqlite = { version = "0.32", features = ["bundled"] }
+directories = "6.0"
+walkdir = "2.5"
+notify = "8.0"
+rayon = "1.10"
+spdx = "0.10"
+chrono = { version = "0.4", features = ["serde"] }
+keyring = "3.6"
+tray-icon = "0.20"
+winit = "0.30"
+resvg = { version = "0.45", default-features = false }
+libc = "0.2"
+
+# Error handling, logging & FFI
+thiserror = "2.0"
+anyhow = "1.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+cxx = "1.0"
+cxx-build = "1.0"
+pkg-config = "0.3"
+
+# Testing
+tempfile = "3.15"
+
+[profile.dev.package.blake3]
+opt-level = 3
+
+[profile.dev.package.sha1]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

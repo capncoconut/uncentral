@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Uncentral
+GenericName=Open-Weight Model Seeder
+Comment=Decentralized peer-to-peer sharing for open-weight AI models
+Exec=uncentral
+Icon=uncentral
+Terminal=false
+Categories=Network;FileTransfer;Utility;
+MimeType=x-scheme-handler/uncentral;
+X-GNOME-Autostart-enabled=true

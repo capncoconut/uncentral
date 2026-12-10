@@ -1,0 +1,10 @@
+# Merge into ~/.hermes/config.yaml (or run `uncentral-ctl agent install --target hermes`)
+mcp_servers:
+  uncentral:
+    command: "uncentral-ctl"
+    args:
+      - "mcp"
+
+skills:
+  auto_load:
+    - uncentral

@@ -1,0 +1,637 @@
+//! Background supervisor managing model scanning, adaptive throttling, authenticated IPC with
+//! `uncentral-seeder`, Nostr NIP-94 publishing, signed proofs, Stealth mode, and Panic mode.
+
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use chrono::{Datelike, Local, Timelike};
+use tokio::process::{Child, Command};
+use tokio::sync::mpsc;
+use tracing::{debug, info, warn};
+use uncentral_adaptive::{AdaptiveState, SeedingBudget, evaluate_budget};
+use uncentral_core::{
+    AppConfig, DetectedModel, NetworkMode, SeedingStrength, StealthConfig, format_bytes_human,
+};
+use uncentral_crypto::{LocalIdentity, generate_session_token};
+use uncentral_discovery::{LanCatalogBeacon, build_nip94_model_event, publish_to_relay};
+use uncentral_hasher::{
+    apply_official_sha256_map, fetch_hf_official_sha256_map, hash_and_verify_model,
+    synthesize_hybrid_torrent,
+};
+use uncentral_ipc::{
+    IPC_TOKEN_ENV, SeederCommand, SeederEvent, default_socket_path, read_frame,
+    verify_auth_command, write_frame,
+};
+use uncentral_platform::{
+    AppPaths, collect_system_snapshot, detect_hash_concurrency_for_path,
+    load_or_create_master_key_with_fallback, set_launch_at_login,
+};
+use uncentral_points::{LocalPointsState, ModelEpochSample, finalize_epoch_and_sign};
+use uncentral_scanner::{ModelWatcher, ScanRoots, scan_all_async};
+use uncentral_storage::{EncryptedStore, OverrideAction, OverrideEvent};
+
+use crate::icons::TrayVisualState;
+
+/// Actions triggered by the native tray menu UI.
+#[derive(Debug, Clone)]
+pub enum UiAction {
+    ToggleMasterSeeding,
+    SetStrength(SeedingStrength),
+    ToggleModel(String),
+    ToggleStealthMode,
+    ToggleLaunchAtLogin,
+    RescanNow,
+    PanicStop,
+    Quit,
+}
+
+/// Immutable snapshot read by the native tray thread to refresh icons and menu labels.
+#[derive(Debug, Clone)]
+pub struct TrayViewModel {
+    pub visual_state: TrayVisualState,
+    pub headline: String,
+    pub adaptive_reason: String,
+    pub points_line: String,
+    pub identity_fingerprint: String,
+    pub config: AppConfig,
+    pub models: Vec<DetectedModel>,
+    pub panic_active: bool,
+}
+
+impl Default for TrayViewModel {
+    fn default() -> Self {
+        Self {
+            visual_state: TrayVisualState::Idle,
+            headline: String::from("Uncentral · Scanning local models…"),
+            adaptive_reason: String::from("Starting up"),
+            points_line: String::from("0 pts · Anonymous local mode"),
+            identity_fingerprint: String::from("…"),
+            config: AppConfig::default(),
+            models: Vec::new(),
+            panic_active: false,
+        }
+    }
+}
+
+struct ManagedSeeder {
+    child: Child,
+    #[cfg(unix)]
+    stream: tokio::net::UnixStream,
+    #[cfg(not(unix))]
+    stream: tokio::net::TcpStream,
+    socket_path: PathBuf,
+}
+
+impl ManagedSeeder {
+    async fn send_command(&mut self, cmd: &SeederCommand) -> Result<SeederEvent> {
+        write_frame(&mut self.stream, cmd).await?;
+        let ev: SeederEvent = read_frame(&mut self.stream).await?;
+        Ok(ev)
+    }
+
+    async fn kill_immediately(&mut self) {
+        let _ = self.child.kill().await;
+        let _ = std::fs::remove_file(&self.socket_path);
+    }
+}
+
+/// Spawns `uncentral-seeder` and performs mutual authenticated IPC handshake.
+async fn spawn_isolated_seeder(paths: &AppPaths) -> Result<ManagedSeeder> {
+    let socket_path = default_socket_path(&paths.runtime_dir);
+    let token = generate_session_token();
+    let token_hex = hex::encode(*token);
+
+    let seeder_bin = locate_seeder_binary()?;
+
+    #[cfg(unix)]
+    {
+        let listener = uncentral_ipc::unix_transport::bind_secure_socket(&socket_path)?;
+
+        let mut cmd = Command::new(&seeder_bin);
+        cmd.arg("--socket")
+            .arg(&socket_path)
+            .env(IPC_TOKEN_ENV, &token_hex)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit());
+
+        let child = cmd
+            .spawn()
+            .with_context(|| format!("spawning {}", seeder_bin.display()))?;
+
+        let (mut stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .context("timed out waiting for uncentral-seeder IPC handshake")??;
+        uncentral_ipc::unix_transport::verify_peer_same_uid(&stream)?;
+
+        let auth_cmd: SeederCommand = read_frame(&mut stream).await?;
+        verify_auth_command(&auth_cmd, &token)?;
+        let ack: SeederEvent = read_frame(&mut stream).await?;
+        debug!(?ack, "isolated seeder authenticated over local Unix socket");
+
+        Ok(ManagedSeeder {
+            child,
+            stream,
+            socket_path,
+        })
+    }
+
+    #[cfg(not(unix))]
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let mut cmd = Command::new(&seeder_bin);
+        cmd.arg("--socket")
+            .arg(addr.to_string())
+            .env(IPC_TOKEN_ENV, &token_hex)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit());
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let child = cmd.spawn()?;
+
+        let (mut stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .context("timed out waiting for uncentral-seeder handshake")??;
+        let auth_cmd: SeederCommand = read_frame(&mut stream).await?;
+        verify_auth_command(&auth_cmd, &token)?;
+        let _ack: SeederEvent = read_frame(&mut stream).await?;
+
+        Ok(ManagedSeeder {
+            child,
+            stream,
+            socket_path,
+        })
+    }
+}
+
+fn locate_seeder_binary() -> Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    let bin_name = if cfg!(windows) {
+        "uncentral-seeder.exe"
+    } else {
+        "uncentral-seeder"
+    };
+    if let Some(dir) = exe.parent() {
+        let sibling = dir.join(bin_name);
+        if sibling.is_file() {
+            return Ok(sibling);
+        }
+    }
+    Ok(PathBuf::from(bin_name))
+}
+
+/// Runs the asynchronous control-plane loop until `Quit` is received.
+pub async fn run_control_plane(
+    mut action_rx: mpsc::Receiver<UiAction>,
+    view_state: Arc<Mutex<TrayViewModel>>,
+    notify_ui: impl Fn() + Send + Sync + 'static,
+) -> Result<()> {
+    let paths = AppPaths::resolve();
+    paths.ensure_dirs()?;
+
+    let master_key = load_or_create_master_key_with_fallback(&paths)?;
+    let dek = master_key.derive_db_key()?;
+    let id_wrap = master_key.derive_identity_wrap_key()?;
+    let nostr_seed = master_key.derive_nostr_seed()?;
+
+    let store = EncryptedStore::open(&paths.db_path, dek, id_wrap)?;
+    let mut identity = store.load_or_create_identity()?;
+    let mut config = store.load_config()?;
+    let mut points: LocalPointsState = store
+        .get_encrypted_json("local_points_state")?
+        .unwrap_or_default();
+
+    let mut panic_active = false;
+    let mut seeder: Option<ManagedSeeder> = match spawn_isolated_seeder(&paths).await {
+        Ok(s) => Some(s),
+        Err(err) => {
+            warn!(error = %err, "could not start uncentral-seeder child process yet");
+            None
+        }
+    };
+    let mut lan_beacon: Option<LanCatalogBeacon> = None;
+
+    // Non-blocking FS watcher
+    let roots = ScanRoots::discover_default(&config.extra_scan_dirs);
+    let (fs_tx, mut fs_rx) = mpsc::channel::<()>(4);
+    let _watcher = ModelWatcher::start(&roots, fs_tx).ok();
+
+    // Perform initial non-blocking scan right away
+    let mut models = scan_hash_and_sync(
+        &roots,
+        &store,
+        &config,
+        &mut seeder,
+        &nostr_seed,
+        &mut lan_beacon,
+    )
+    .await;
+
+    let mut last_budget = evaluate_budget(
+        &collect_system_snapshot(&config, panic_active, 0, 0).await,
+        &[],
+    );
+    update_view(
+        &view_state,
+        &config,
+        &models,
+        &points,
+        &identity,
+        &last_budget,
+        panic_active,
+    );
+    notify_ui();
+
+    let mut adaptive_tick = tokio::time::interval(Duration::from_secs(5));
+    let mut proof_tick = tokio::time::interval(Duration::from_secs(3600));
+    let mut last_uploaded_snapshot: u64 = 0;
+
+    loop {
+        tokio::select! {
+            Some(action) = action_rx.recv() => {
+                match action {
+                    UiAction::ToggleMasterSeeding => {
+                        config.master_seeding_enabled = !config.master_seeding_enabled;
+                        if config.master_seeding_enabled {
+                            panic_active = false;
+                            if seeder.is_none() {
+                                seeder = spawn_isolated_seeder(&paths).await.ok();
+                            }
+                        }
+                        let _ = store.save_config(&config);
+                        record_manual_override(
+                            &store,
+                            if config.master_seeding_enabled {
+                                OverrideAction::Resumed
+                            } else {
+                                OverrideAction::Paused
+                            },
+                        );
+                    }
+                    UiAction::SetStrength(new_strength) => {
+                        let prev = config.strength;
+                        config.strength = new_strength;
+                        let _ = store.save_config(&config);
+                        let dir = match (prev, new_strength) {
+                            (SeedingStrength::Helpful, _) | (SeedingStrength::Balanced, SeedingStrength::Gentle) => {
+                                OverrideAction::ReducedStrength
+                            }
+                            _ => OverrideAction::IncreasedStrength,
+                        };
+                        record_manual_override(&store, dir);
+                    }
+                    UiAction::ToggleModel(model_id) => {
+                        if let Some(m) = models.iter_mut().find(|m| m.id == model_id) {
+                            if !m.verification.is_corrupted() {
+                                m.seeding_enabled = !m.seeding_enabled;
+                                let _ = store.set_model_seeding_override(&m.id, m.seeding_enabled);
+                                if let Some(ref mut s) = seeder {
+                                    if m.seeding_enabled {
+                                        if let Ok(synth) = synthesize_hybrid_torrent(m, Some(&store)) {
+                                            let _ = s.send_command(&SeederCommand::AddSeed {
+                                                model_id: m.id.clone(),
+                                                infohash: synth.infohash,
+                                                torrent_bytes: synth.torrent_bytes,
+                                                file_paths: m.files.iter().map(|f| (f.relative_path.clone(), f.disk_path.clone())).collect(),
+                                                web_seed_url: m.web_seed_url.clone(),
+                                                super_seeding: true,
+                                            }).await;
+                                        }
+                                    } else {
+                                        let _ = s.send_command(&SeederCommand::RemoveSeed {
+                                            model_id: m.id.clone(),
+                                        }).await;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    UiAction::ToggleStealthMode => {
+                        let entering_stealth = matches!(config.network_mode, NetworkMode::Everyday);
+                        config.network_mode = if entering_stealth {
+                            NetworkMode::Stealth(StealthConfig::default())
+                        } else {
+                            NetworkMode::Everyday
+                        };
+                        let _ = store.save_config(&config);
+                        if entering_stealth {
+                            if let Some(beacon) = lan_beacon.take() {
+                                beacon.shutdown();
+                            }
+                        }
+                        if let Some(ref mut s) = seeder {
+                            let _ = s.send_command(&SeederCommand::SetNetworkMode {
+                                mode: config.network_mode.clone(),
+                            }).await;
+                        }
+                    }
+                    UiAction::ToggleLaunchAtLogin => {
+                        config.launch_at_login = !config.launch_at_login;
+                        if let Ok(exe) = std::env::current_exe() {
+                            let _ = set_launch_at_login(config.launch_at_login, &exe);
+                        }
+                        let _ = store.save_config(&config);
+                    }
+                    UiAction::RescanNow => {
+                        let r = ScanRoots::discover_default(&config.extra_scan_dirs);
+                        models = scan_hash_and_sync(
+                            &r,
+                            &store,
+                            &config,
+                            &mut seeder,
+                            &nostr_seed,
+                            &mut lan_beacon,
+                        ).await;
+                    }
+                    UiAction::PanicStop => {
+                        warn!("PANIC MODE triggered by user");
+                        panic_active = true;
+                        config.master_seeding_enabled = false;
+                        if let Some(mut s) = seeder.take() {
+                            s.kill_immediately().await;
+                        }
+                        if let Some(beacon) = lan_beacon.take() {
+                            beacon.shutdown();
+                        }
+                        let _ = std::fs::remove_dir_all(&paths.staging_dir);
+                        let _ = store.wipe_transient_state();
+                        if config.rotate_identity_on_panic {
+                            identity = LocalIdentity::generate();
+                            let _ = store.save_identity(&identity);
+                        }
+                        let _ = store.save_config(&config);
+                        if config.quit_on_panic {
+                            break;
+                        }
+                    }
+                    UiAction::Quit => {
+                        if let Some(mut s) = seeder.take() {
+                            let _ = s.send_command(&SeederCommand::Shutdown).await;
+                            s.kill_immediately().await;
+                        }
+                        if let Some(beacon) = lan_beacon.take() {
+                            beacon.shutdown();
+                        }
+                        break;
+                    }
+                }
+
+                let since = Local::now().timestamp() - 45 * 86_400;
+                let overrides = store.load_override_events(since).unwrap_or_default();
+                let snap = collect_system_snapshot(&config, panic_active, 0, 0).await;
+                last_budget = evaluate_budget(&snap, &overrides);
+                apply_budget_to_seeder(&mut seeder, &last_budget).await;
+                update_view(&view_state, &config, &models, &points, &identity, &last_budget, panic_active);
+                notify_ui();
+            }
+            Some(()) = fs_rx.recv() => {
+                // Coalesce bursty FS events briefly
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                while fs_rx.try_recv().is_ok() {}
+                let r = ScanRoots::discover_default(&config.extra_scan_dirs);
+                models = scan_hash_and_sync(
+                    &r,
+                    &store,
+                    &config,
+                    &mut seeder,
+                    &nostr_seed,
+                    &mut lan_beacon,
+                ).await;
+                update_view(&view_state, &config, &models, &points, &identity, &last_budget, panic_active);
+                notify_ui();
+            }
+            _ = adaptive_tick.tick() => {
+                let since = Local::now().timestamp() - 45 * 86_400;
+                let overrides = store.load_override_events(since).unwrap_or_default();
+                let snap = collect_system_snapshot(&config, panic_active, 0, 0).await;
+                last_budget = evaluate_budget(&snap, &overrides);
+                apply_budget_to_seeder(&mut seeder, &last_budget).await;
+
+                if let Some(ref mut s) = seeder {
+                    if let Ok(SeederEvent::MetricsSnapshot { total_uploaded_bytes, .. }) =
+                        s.send_command(&SeederCommand::QueryMetrics).await
+                    {
+                        let delta = total_uploaded_bytes.saturating_sub(last_uploaded_snapshot);
+                        last_uploaded_snapshot = total_uploaded_bytes;
+                        if delta > 0 {
+                            points.month_bytes_uploaded = points.month_bytes_uploaded.saturating_add(delta);
+                            points.total_bytes_uploaded = points.total_bytes_uploaded.saturating_add(delta);
+                            let _ = store.put_encrypted_json("local_points_state", &points);
+                        }
+                    }
+                }
+
+                update_view(&view_state, &config, &models, &points, &identity, &last_budget, panic_active);
+                notify_ui();
+            }
+            _ = proof_tick.tick() => {
+                if !panic_active && !last_budget.is_paused() {
+                    let samples: Vec<ModelEpochSample> = models
+                        .iter()
+                        .filter(|m| m.seeding_enabled && m.infohash.is_some())
+                        .map(|m| ModelEpochSample {
+                            infohash_canonical: m.infohash.map_or_else(String::new, |i| i.canonical_id()),
+                            bytes_uploaded: 0,
+                            night_bytes_uploaded: 0,
+                            lan_bytes_uploaded: 0,
+                            available_ms: 3_600_000,
+                            estimated_seeders: 1,
+                        })
+                        .collect();
+                    if !samples.is_empty() {
+                        let now = Local::now();
+                        let ym = (now.year() as u32) * 100 + now.month();
+                        let end = now.timestamp();
+                        if let Ok(signed) = finalize_epoch_and_sign(
+                            &mut points,
+                            &identity,
+                            end - 3600,
+                            end,
+                            ym,
+                            &samples,
+                            &[],
+                        ) {
+                            let _ = store.append_signed_proof(points.last_epoch_seq, end - 3600, end, &signed);
+                            let _ = store.put_encrypted_json("local_points_state", &points);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+async fn scan_hash_and_sync(
+    roots: &ScanRoots,
+    store: &EncryptedStore,
+    config: &AppConfig,
+    seeder: &mut Option<ManagedSeeder>,
+    nostr_seed: &[u8; 32],
+    lan_beacon: &mut Option<LanCatalogBeacon>,
+) -> Vec<DetectedModel> {
+    let mut models = scan_all_async(roots.clone()).await;
+    let proxy = match &config.network_mode {
+        NetworkMode::Stealth(cfg) => cfg.socks5_proxy.as_deref(),
+        NetworkMode::Everyday => None,
+    };
+
+    for m in &mut models {
+        // Apply persisted per-model toggle override
+        if let Ok(Some(override_val)) = store.get_model_seeding_override(&m.id) {
+            m.seeding_enabled = override_val;
+        }
+        // Fetch official HF SHA-256 digests when repo+rev known (gracefully skipped offline)
+        if let (Some(repo), Some(rev)) = (m.hf_repo_id.as_deref(), m.hf_revision.as_deref()) {
+            let map = fetch_hf_official_sha256_map(repo, rev, proxy).await;
+            apply_official_sha256_map(m, &map);
+        }
+
+        let concurrency = detect_hash_concurrency_for_path(&m.root_path);
+        if let Err(err) = hash_and_verify_model(m, Some(store), concurrency) {
+            warn!(model = %m.display_name, error = %err, "hashing failed");
+            continue;
+        }
+
+        if let Ok(synth) = synthesize_hybrid_torrent(m, Some(store)) {
+            m.infohash = Some(synth.infohash);
+            if m.seeding_enabled && !m.verification.is_corrupted() {
+                if let Some(s) = seeder.as_mut() {
+                    let _ = s
+                        .send_command(&SeederCommand::AddSeed {
+                            model_id: m.id.clone(),
+                            infohash: synth.infohash,
+                            torrent_bytes: synth.torrent_bytes,
+                            file_paths: m
+                                .files
+                                .iter()
+                                .map(|f| (f.relative_path.clone(), f.disk_path.clone()))
+                                .collect(),
+                            web_seed_url: m.web_seed_url.clone(),
+                            super_seeding: true,
+                        })
+                        .await;
+                }
+
+                // Publish signed Nostr NIP-94 catalog event for permissive verified models
+                if config.enable_nostr_catalog && m.license.allows_auto_seed() {
+                    if let Ok(ev) = build_nip94_model_event(nostr_seed, m, &synth.magnet_uri) {
+                        for relay in &config.nostr_relays {
+                            let relay = relay.clone();
+                            let ev_clone = ev.clone();
+                            let mode = config.network_mode.clone();
+                            tokio::spawn(async move {
+                                let _ = publish_to_relay(&relay, &ev_clone, &mode).await;
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if config.enable_lan_mdns_catalog
+        && matches!(config.network_mode, NetworkMode::Everyday)
+        && lan_beacon.is_none()
+    {
+        if let Some(first_ih) = models.iter().find_map(|m| m.infohash) {
+            *lan_beacon = LanCatalogBeacon::start("node", 6881, &first_ih.canonical_id()).ok();
+        }
+    }
+
+    info!(count = models.len(), "completed non-blocking model scan");
+    models
+}
+
+async fn apply_budget_to_seeder(seeder: &mut Option<ManagedSeeder>, budget: &SeedingBudget) {
+    if let Some(s) = seeder.as_mut() {
+        let _ = s
+            .send_command(&SeederCommand::ApplyBudget {
+                paused: budget.is_paused(),
+                max_upload_bps: budget.max_upload_bps,
+                max_connections: budget.max_connections,
+                super_seed_rare: budget.enable_super_seeding_rare,
+            })
+            .await;
+    }
+}
+
+fn record_manual_override(store: &EncryptedStore, action: OverrideAction) {
+    let now = Local::now();
+    let ev = OverrideEvent {
+        timestamp_unix: now.timestamp(),
+        hour_bucket_2h: ((now.hour() as u8) / 2) % 12,
+        is_weekday: now.weekday().num_days_from_monday() < 5,
+        on_battery: false,
+        action,
+    };
+    let _ = store.record_override_event(&ev);
+}
+
+fn update_view(
+    view_state: &Arc<Mutex<TrayViewModel>>,
+    config: &AppConfig,
+    models: &[DetectedModel],
+    points: &LocalPointsState,
+    identity: &LocalIdentity,
+    budget: &SeedingBudget,
+    panic_active: bool,
+) {
+    let active_count = models.iter().filter(|m| m.seeding_enabled).count();
+    let visual_state = if panic_active {
+        TrayVisualState::Alert
+    } else if matches!(config.network_mode, NetworkMode::Stealth(_)) {
+        TrayVisualState::Stealth
+    } else if budget.is_paused() {
+        TrayVisualState::Paused
+    } else if active_count > 0
+        && matches!(
+            budget.state,
+            AdaptiveState::Active | AdaptiveState::Boosted | AdaptiveState::Throttled
+        )
+    {
+        TrayVisualState::Seeding
+    } else {
+        TrayVisualState::Idle
+    };
+
+    let shared_str = format_bytes_human(points.month_bytes_uploaded);
+    let headline = if panic_active {
+        String::from("Uncentral · Stopped (Panic mode)")
+    } else if active_count == 0 {
+        format!(
+            "Uncentral · {} models found · {shared_str} this month",
+            models.len()
+        )
+    } else {
+        format!("Uncentral · Sharing {active_count} models · {shared_str} this month")
+    };
+
+    let pts = points.total_points_milli / 1000;
+    let points_line = format!(
+        "{pts} pts · {}-day streak · {} badges (Anonymous)",
+        points.streak_days,
+        points.badges.len()
+    );
+
+    let mut vm = view_state.lock().expect("view_state lock poisoned");
+    *vm = TrayViewModel {
+        visual_state,
+        headline,
+        adaptive_reason: budget.user_facing_reason.clone(),
+        points_line,
+        identity_fingerprint: identity.anonymous_fingerprint(),
+        config: config.clone(),
+        models: models.to_vec(),
+        panic_active,
+    };
+}

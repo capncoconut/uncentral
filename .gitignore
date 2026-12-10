@@ -1,0 +1,15 @@
+/target
+**/target
+/dist
+/web/node_modules
+/web/dist
+*.db
+*.db-shm
+*.db-wal
+*.sock
+.DS_Store
+*.dmg
+*.pkg
+*.msi
+*.deb
+*.AppImage

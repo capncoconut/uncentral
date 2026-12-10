@@ -1,0 +1,906 @@
+//! Zero-configuration, cross-platform local AI model scanner and filesystem watcher.
+//!
+//! Automatically detects open-weight models in:
+//! - Hugging Face Hub (`~/.cache/huggingface/hub`, `$HF_HOME`, `$HF_HUB_CACHE`)
+//! - Ollama (`~/.ollama/models`, `/usr/share/ollama/.ollama/models`, `$OLLAMA_MODELS`)
+//! - LM Studio (`~/.lmstudio/models`, `~/.cache/lm-studio/models`)
+//! - MLX & loose `.gguf` / `.safetensors` directories (`~/models`, `~/.mlx`, user-added folders)
+
+use std::collections::BTreeSet;
+use std::fs::{self, File};
+use std::io::{BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
+use serde::Deserialize;
+use thiserror::Error;
+use tokio::sync::mpsc;
+use tracing::{debug, warn};
+use uncentral_core::{DetectedModel, ModelEcosystem, ModelFile, VerificationStatus};
+use uncentral_license::{classify_license_str, detect_model_license};
+use walkdir::WalkDir;
+
+/// Scanner errors.
+#[derive(Debug, Error)]
+pub enum ScanError {
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("filesystem watcher error: {0}")]
+    Watch(#[from] notify::Error),
+}
+
+/// Platform-appropriate scan roots discovered with zero user configuration.
+#[derive(Debug, Clone, Default)]
+pub struct ScanRoots {
+    pub huggingface_hub_dirs: Vec<PathBuf>,
+    pub ollama_models_dirs: Vec<PathBuf>,
+    pub lmstudio_models_dirs: Vec<PathBuf>,
+    pub loose_model_dirs: Vec<PathBuf>,
+}
+
+impl ScanRoots {
+    /// Detects all standard model cache locations for the current platform (macOS, Linux, Windows).
+    pub fn discover_default(extra_dirs: &[PathBuf]) -> Self {
+        let mut roots = Self::default();
+        let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
+
+        // 1. Hugging Face Hub cache (respecting HF_HUB_CACHE and HF_HOME first)
+        if let Ok(hub) = std::env::var("HF_HUB_CACHE") {
+            push_unique(&mut roots.huggingface_hub_dirs, PathBuf::from(hub));
+        }
+        if let Ok(hf_home) = std::env::var("HF_HOME") {
+            push_unique(
+                &mut roots.huggingface_hub_dirs,
+                PathBuf::from(hf_home).join("hub"),
+            );
+        }
+        if let Some(ref h) = home {
+            push_unique(
+                &mut roots.huggingface_hub_dirs,
+                h.join(".cache").join("huggingface").join("hub"),
+            );
+        }
+
+        // 2. Ollama models cache
+        if let Ok(ollama) = std::env::var("OLLAMA_MODELS") {
+            push_unique(&mut roots.ollama_models_dirs, PathBuf::from(ollama));
+        }
+        if let Some(ref h) = home {
+            push_unique(
+                &mut roots.ollama_models_dirs,
+                h.join(".ollama").join("models"),
+            );
+        }
+        #[cfg(target_os = "linux")]
+        {
+            push_unique(
+                &mut roots.ollama_models_dirs,
+                PathBuf::from("/usr/share/ollama/.ollama/models"),
+            );
+            push_unique(
+                &mut roots.ollama_models_dirs,
+                PathBuf::from("/var/lib/ollama/models"),
+            );
+        }
+
+        // 3. LM Studio models cache
+        if let Some(ref h) = home {
+            push_unique(
+                &mut roots.lmstudio_models_dirs,
+                h.join(".lmstudio").join("models"),
+            );
+            push_unique(
+                &mut roots.lmstudio_models_dirs,
+                h.join(".cache").join("lm-studio").join("models"),
+            );
+        }
+
+        // 4. MLX & loose weight folders
+        if let Some(ref h) = home {
+            push_unique(&mut roots.loose_model_dirs, h.join("models"));
+            push_unique(&mut roots.loose_model_dirs, h.join(".mlx"));
+        }
+        for extra in extra_dirs {
+            push_unique(&mut roots.loose_model_dirs, extra.clone());
+        }
+
+        roots
+    }
+
+    /// Returns all currently existing directories across all ecosystems.
+    pub fn existing_watch_dirs(&self) -> Vec<PathBuf> {
+        let mut set = BTreeSet::new();
+        for dir in self
+            .huggingface_hub_dirs
+            .iter()
+            .chain(&self.ollama_models_dirs)
+            .chain(&self.lmstudio_models_dirs)
+            .chain(&self.loose_model_dirs)
+        {
+            if dir.exists() {
+                set.insert(dir.clone());
+            }
+        }
+        set.into_iter().collect()
+    }
+}
+
+fn push_unique(list: &mut Vec<PathBuf>, path: PathBuf) {
+    if !list.contains(&path) {
+        list.push(path);
+    }
+}
+
+/// Scans all configured roots without blocking the caller's async runtime.
+pub async fn scan_all_async(roots: ScanRoots) -> Vec<DetectedModel> {
+    tokio::task::spawn_blocking(move || scan_all_blocking(&roots))
+        .await
+        .unwrap_or_default()
+}
+
+/// Synchronously scans all configured roots for open-weight models.
+pub fn scan_all_blocking(roots: &ScanRoots) -> Vec<DetectedModel> {
+    let mut models = Vec::new();
+    let mut seen_ids = BTreeSet::new();
+
+    for hub_dir in &roots.huggingface_hub_dirs {
+        if hub_dir.is_dir() {
+            for m in scan_huggingface_hub(hub_dir) {
+                if seen_ids.insert(m.id.clone()) {
+                    models.push(m);
+                }
+            }
+        }
+    }
+
+    for ollama_dir in &roots.ollama_models_dirs {
+        if ollama_dir.is_dir() {
+            for m in scan_ollama_dir(ollama_dir) {
+                if seen_ids.insert(m.id.clone()) {
+                    models.push(m);
+                }
+            }
+        }
+    }
+
+    for lms_dir in &roots.lmstudio_models_dirs {
+        if lms_dir.is_dir() {
+            for m in scan_loose_or_lmstudio_dir(lms_dir, ModelEcosystem::LmStudio) {
+                if seen_ids.insert(m.id.clone()) {
+                    models.push(m);
+                }
+            }
+        }
+    }
+
+    for loose_dir in &roots.loose_model_dirs {
+        if loose_dir.is_dir() {
+            for m in scan_loose_or_lmstudio_dir(loose_dir, ModelEcosystem::LooseWeights) {
+                if seen_ids.insert(m.id.clone()) {
+                    models.push(m);
+                }
+            }
+        }
+    }
+
+    models.sort_by(|a, b| a.display_name.cmp(&b.display_name));
+    models
+}
+
+/// Scans a Hugging Face Hub directory (`models--<org>--<repo>/snapshots/<rev>/`).
+pub fn scan_huggingface_hub(hub_dir: &Path) -> Vec<DetectedModel> {
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir(hub_dir) else {
+        return out;
+    };
+
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(repo_encoded) = name_str.strip_prefix("models--") else {
+            continue;
+        };
+        let repo_id = repo_encoded.replace("--", "/");
+        let repo_dir = entry.path();
+        let snapshots_dir = repo_dir.join("snapshots");
+        if !snapshots_dir.is_dir() {
+            continue;
+        }
+
+        // Prefer refs/main revision when present; otherwise scan all snapshot dirs
+        let preferred_rev = fs::read_to_string(repo_dir.join("refs").join("main"))
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+
+        let mut rev_dirs = Vec::new();
+        if let Some(ref rev) = preferred_rev {
+            let p = snapshots_dir.join(rev);
+            if p.is_dir() {
+                rev_dirs.push((rev.clone(), p));
+            }
+        }
+        if rev_dirs.is_empty() {
+            if let Ok(snaps) = fs::read_dir(&snapshots_dir) {
+                for s in snaps.flatten() {
+                    if s.path().is_dir() {
+                        if let Some(rev) = s.file_name().to_str() {
+                            rev_dirs.push((rev.to_owned(), s.path()));
+                        }
+                    }
+                }
+            }
+        }
+
+        for (revision, snap_dir) in rev_dirs {
+            let files = collect_snapshot_files(&snap_dir);
+            if !has_weight_files(&files) {
+                continue;
+            }
+            let total_bytes: u64 = files.iter().map(|f| f.size_bytes).sum();
+            let architecture = read_config_architecture(&snap_dir.join("config.json"));
+            let license = detect_model_license(&snap_dir, None);
+            let is_mlx = repo_id.to_ascii_lowercase().contains("mlx")
+                || files.iter().any(|f| f.relative_path.contains("mlx"));
+            let ecosystem = if is_mlx {
+                ModelEcosystem::Mlx
+            } else {
+                ModelEcosystem::HuggingFace
+            };
+            let web_seed_url = Some(format!(
+                "https://huggingface.co/{repo_id}/resolve/{revision}/"
+            ));
+            let seeding_enabled = license.allows_auto_seed();
+
+            out.push(DetectedModel {
+                id: format!("hf:{repo_id}@{revision}"),
+                display_name: repo_id.clone(),
+                hf_repo_id: Some(repo_id.clone()),
+                hf_revision: Some(revision),
+                architecture,
+                ecosystem,
+                root_path: snap_dir,
+                files,
+                total_bytes,
+                license,
+                verification: VerificationStatus::Pending,
+                infohash: None,
+                web_seed_url,
+                seeding_enabled,
+            });
+        }
+    }
+
+    out
+}
+
+fn collect_snapshot_files(snap_dir: &Path) -> Vec<ModelFile> {
+    let mut files = Vec::new();
+    for entry in WalkDir::new(snap_dir)
+        .follow_links(false)
+        .into_iter()
+        .flatten()
+    {
+        let path = entry.path();
+        if path == snap_dir {
+            continue;
+        }
+        let Ok(rel) = path.strip_prefix(snap_dir) else {
+            continue;
+        };
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if should_skip_relative_path(&rel_str) {
+            continue;
+        }
+
+        // Resolve symlink target to inspect HF blob name (which is the official LFS SHA-256!)
+        let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let Ok(meta) = fs::metadata(&resolved) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+
+        let official_sha256 = resolved
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| is_sha256_hex(n))
+            .map(str::to_ascii_lowercase);
+
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos() as i64);
+
+        files.push(ModelFile {
+            relative_path: rel_str,
+            disk_path: resolved,
+            size_bytes: meta.len(),
+            mtime_ns,
+            official_sha256,
+            blake3_hex: None,
+            computed_sha256: None,
+        });
+    }
+    files.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+    files
+}
+
+#[derive(Debug, Deserialize)]
+struct OllamaManifest {
+    config: Option<OllamaLayer>,
+    layers: Vec<OllamaLayer>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OllamaLayer {
+    #[serde(rename = "mediaType")]
+    media_type: String,
+    digest: String,
+    size: u64,
+}
+
+/// Scans Ollama OCI manifests (`manifests/<registry>/<ns>/<name>/<tag>`) and maps layers to `blobs/`.
+pub fn scan_ollama_dir(ollama_dir: &Path) -> Vec<DetectedModel> {
+    let mut out = Vec::new();
+    let manifests_dir = ollama_dir.join("manifests");
+    let blobs_dir = ollama_dir.join("blobs");
+    if !manifests_dir.is_dir() || !blobs_dir.is_dir() {
+        return out;
+    }
+
+    for entry in WalkDir::new(&manifests_dir).into_iter().flatten() {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(rel) = path.strip_prefix(&manifests_dir) else {
+            continue;
+        };
+        let parts: Vec<String> = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        if parts.len() < 2 {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(path) else {
+            continue;
+        };
+        let Ok(manifest) = serde_json::from_str::<OllamaManifest>(&raw) else {
+            continue;
+        };
+
+        let model_name = if parts.len() >= 4 {
+            format!(
+                "{}/{}:{}",
+                parts[parts.len() - 3],
+                parts[parts.len() - 2],
+                parts[parts.len() - 1]
+            )
+        } else {
+            parts.join("/")
+        };
+
+        let mut files = Vec::new();
+        let mut license_text = None;
+        let mut gguf_arch = None;
+        let mut gguf_license = None;
+
+        let all_layers = manifest.config.into_iter().chain(manifest.layers);
+
+        for layer in all_layers {
+            let blob_filename = layer.digest.replace(':', "-");
+            let blob_path = blobs_dir.join(&blob_filename);
+            let Ok(meta) = fs::metadata(&blob_path) else {
+                continue;
+            };
+            let official_sha256 = layer
+                .digest
+                .strip_prefix("sha256:")
+                .filter(|h| is_sha256_hex(h))
+                .map(str::to_ascii_lowercase);
+
+            if layer.media_type.contains("license") && meta.len() < 256 * 1024 {
+                license_text = fs::read_to_string(&blob_path).ok();
+            }
+            if layer.media_type.contains("image.model") {
+                if let Some(gguf) = parse_gguf_header(&blob_path) {
+                    gguf_arch = gguf.architecture;
+                    gguf_license = gguf.license;
+                }
+            }
+
+            let mtime_ns = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos() as i64);
+
+            files.push(ModelFile {
+                relative_path: format!("blobs/{blob_filename}"),
+                disk_path: blob_path,
+                size_bytes: meta.len().max(layer.size),
+                mtime_ns,
+                official_sha256,
+                blake3_hex: None,
+                computed_sha256: None,
+            });
+        }
+
+        if files.is_empty() {
+            continue;
+        }
+        files.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+        let total_bytes: u64 = files.iter().map(|f| f.size_bytes).sum();
+
+        let license = if let Some(ref hint) = gguf_license {
+            classify_license_str(hint)
+        } else if let Some(ref txt) = license_text {
+            classify_license_str(infer_license_from_inline_text(txt))
+        } else {
+            uncentral_core::LicensePolicy::ManualOnly {
+                detected_raw: None,
+                reason: String::from("no license metadata in Ollama manifest"),
+            }
+        };
+        let seeding_enabled = license.allows_auto_seed();
+
+        out.push(DetectedModel {
+            id: format!("ollama:{model_name}"),
+            display_name: format!("ollama/{model_name}"),
+            hf_repo_id: None,
+            hf_revision: None,
+            architecture: gguf_arch,
+            ecosystem: ModelEcosystem::Ollama,
+            root_path: path.to_path_buf(),
+            files,
+            total_bytes,
+            license,
+            verification: VerificationStatus::Pending,
+            infohash: None,
+            web_seed_url: None,
+            seeding_enabled,
+        });
+    }
+
+    out
+}
+
+/// Scans LM Studio or loose model directories for standalone `.gguf` files or model folders with
+/// `config.json` + `.safetensors`.
+pub fn scan_loose_or_lmstudio_dir(root: &Path, ecosystem: ModelEcosystem) -> Vec<DetectedModel> {
+    let mut out = Vec::new();
+    let mut handled_dirs = BTreeSet::new();
+
+    for entry in WalkDir::new(root).max_depth(4).into_iter().flatten() {
+        let path = entry.path();
+        if entry.file_type().is_dir() && path.join("config.json").is_file() {
+            let files = collect_snapshot_files(path);
+            if has_weight_files(&files) {
+                handled_dirs.insert(path.to_path_buf());
+                let total_bytes: u64 = files.iter().map(|f| f.size_bytes).sum();
+                let rel_name = path
+                    .strip_prefix(root)
+                    .ok()
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| {
+                        path.file_name().map_or_else(
+                            || String::from("model"),
+                            |n| n.to_string_lossy().into_owned(),
+                        )
+                    });
+                let license = detect_model_license(path, None);
+                let seeding_enabled = license.allows_auto_seed();
+                out.push(DetectedModel {
+                    id: format!("dir:{rel_name}"),
+                    display_name: rel_name,
+                    hf_repo_id: None,
+                    hf_revision: None,
+                    architecture: read_config_architecture(&path.join("config.json")),
+                    ecosystem,
+                    root_path: path.to_path_buf(),
+                    files,
+                    total_bytes,
+                    license,
+                    verification: VerificationStatus::Pending,
+                    infohash: None,
+                    web_seed_url: None,
+                    seeding_enabled,
+                });
+            }
+        }
+    }
+
+    // Standalone .gguf files not already part of a config.json directory
+    for entry in WalkDir::new(root).max_depth(5).into_iter().flatten() {
+        let path = entry.path();
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let is_gguf = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
+        if !is_gguf {
+            continue;
+        }
+        if handled_dirs.iter().any(|d| path.starts_with(d)) {
+            continue;
+        }
+
+        let Ok(meta) = fs::metadata(path) else {
+            continue;
+        };
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos() as i64);
+
+        let gguf = parse_gguf_header(path);
+        let file_name = path.file_name().map_or_else(
+            || String::from("model.gguf"),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        let display_name = gguf
+            .as_ref()
+            .and_then(|g| g.name.clone())
+            .unwrap_or_else(|| file_name.clone());
+        let parent = path.parent().unwrap_or(root);
+        let license =
+            detect_model_license(parent, gguf.as_ref().and_then(|g| g.license.as_deref()));
+        let seeding_enabled = license.allows_auto_seed();
+        let rel_id = path.strip_prefix(root).ok().map_or_else(
+            || file_name.clone(),
+            |p| p.to_string_lossy().replace('\\', "/"),
+        );
+
+        out.push(DetectedModel {
+            id: format!("gguf:{rel_id}"),
+            display_name,
+            hf_repo_id: None,
+            hf_revision: None,
+            architecture: gguf.and_then(|g| g.architecture),
+            ecosystem,
+            root_path: parent.to_path_buf(),
+            files: vec![ModelFile {
+                relative_path: file_name,
+                disk_path: path.to_path_buf(),
+                size_bytes: meta.len(),
+                mtime_ns,
+                official_sha256: None,
+                blake3_hex: None,
+                computed_sha256: None,
+            }],
+            total_bytes: meta.len(),
+            license,
+            verification: VerificationStatus::Pending,
+            infohash: None,
+            web_seed_url: None,
+            seeding_enabled,
+        });
+    }
+
+    out
+}
+
+/// Extracted metadata from a binary GGUF v2/v3 header.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GgufHeaderMeta {
+    pub version: u32,
+    pub name: Option<String>,
+    pub architecture: Option<String>,
+    pub license: Option<String>,
+}
+
+/// Lightweight, bounds-checked GGUF v2/v3 header parser (reads only the leading KV table).
+pub fn parse_gguf_header(path: &Path) -> Option<GgufHeaderMeta> {
+    let file = File::open(path).ok()?;
+    let mut reader = BufReader::new(file);
+
+    let mut magic = [0u8; 4];
+    reader.read_exact(&mut magic).ok()?;
+    if &magic != b"GGUF" {
+        return None;
+    }
+
+    let version = read_u32_le(&mut reader)?;
+    if !(2..=3).contains(&version) {
+        return None;
+    }
+
+    let _tensor_count = read_u64_le(&mut reader)?;
+    let kv_count = read_u64_le(&mut reader)?.min(256);
+
+    let mut meta = GgufHeaderMeta {
+        version,
+        ..Default::default()
+    };
+
+    for _ in 0..kv_count {
+        let key = read_gguf_string(&mut reader)?;
+        let val_type = read_u32_le(&mut reader)?;
+        match val_type {
+            // GGUF_TYPE_STRING = 8
+            8 => {
+                let val = read_gguf_string(&mut reader)?;
+                match key.as_str() {
+                    "general.name" => meta.name = Some(val),
+                    "general.architecture" => meta.architecture = Some(val),
+                    "general.license" => meta.license = Some(val),
+                    _ => {}
+                }
+            }
+            other => {
+                skip_gguf_value(&mut reader, other, 0)?;
+            }
+        }
+        if meta.name.is_some() && meta.architecture.is_some() && meta.license.is_some() {
+            break;
+        }
+    }
+
+    Some(meta)
+}
+
+fn read_u32_le<R: Read>(r: &mut R) -> Option<u32> {
+    let mut b = [0u8; 4];
+    r.read_exact(&mut b).ok()?;
+    Some(u32::from_le_bytes(b))
+}
+
+fn read_u64_le<R: Read>(r: &mut R) -> Option<u64> {
+    let mut b = [0u8; 8];
+    r.read_exact(&mut b).ok()?;
+    Some(u64::from_le_bytes(b))
+}
+
+fn read_gguf_string<R: Read>(r: &mut R) -> Option<String> {
+    let len = read_u64_le(r)?;
+    if len > 1_048_576 {
+        return None;
+    }
+    let mut buf = vec![0u8; len as usize];
+    r.read_exact(&mut buf).ok()?;
+    String::from_utf8(buf).ok()
+}
+
+fn skip_gguf_value<R: Read>(r: &mut R, val_type: u32, depth: u8) -> Option<()> {
+    if depth > 4 {
+        return None;
+    }
+    let fixed_size: Option<usize> = match val_type {
+        0 | 1 | 7 => Some(1), // uint8, int8, bool
+        2 | 3 => Some(2),     // uint16, int16
+        4..=6 => Some(4),     // uint32, int32, float32
+        10..=12 => Some(8),   // uint64, int64, float64
+        _ => None,
+    };
+    if let Some(n) = fixed_size {
+        let mut sink = [0u8; 8];
+        r.read_exact(&mut sink[..n]).ok()?;
+        return Some(());
+    }
+    match val_type {
+        8 => {
+            let len = read_u64_le(r)?;
+            if len > 16 * 1024 * 1024 {
+                return None;
+            }
+            std::io::copy(&mut r.take(len), &mut std::io::sink()).ok()?;
+            Some(())
+        }
+        9 => {
+            // Array: elem_type (u32), count (u64)
+            let elem_type = read_u32_le(r)?;
+            let count = read_u64_le(r)?;
+            if count > 2_000_000 {
+                return None;
+            }
+            for _ in 0..count {
+                skip_gguf_value(r, elem_type, depth + 1)?;
+            }
+            Some(())
+        }
+        _ => None,
+    }
+}
+
+fn read_config_architecture(config_path: &Path) -> Option<String> {
+    let text = fs::read_to_string(config_path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&text).ok()?;
+    val.get("model_type")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| {
+            val.get("architectures")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
+}
+
+fn has_weight_files(files: &[ModelFile]) -> bool {
+    files.iter().any(|f| {
+        Path::new(&f.relative_path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("safetensors")
+                    || ext.eq_ignore_ascii_case("gguf")
+                    || ext.eq_ignore_ascii_case("bin")
+                    || ext.eq_ignore_ascii_case("npz")
+                    || ext.eq_ignore_ascii_case("pt")
+                    || ext.eq_ignore_ascii_case("onnx")
+            })
+    })
+}
+
+fn should_skip_relative_path(rel: &str) -> bool {
+    let name = rel.rsplit('/').next().unwrap_or(rel);
+    name == ".DS_Store"
+        || name == "Thumbs.db"
+        || name.starts_with(".uncentral-")
+        || Path::new(name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("lock") || ext.eq_ignore_ascii_case("part"))
+}
+
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn infer_license_from_inline_text(text: &str) -> &str {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("apache license") && lower.contains("2.0") {
+        "Apache-2.0"
+    } else if lower.contains("mit license")
+        || lower.contains("permission is hereby granted, free of charge")
+    {
+        "MIT"
+    } else if lower.contains("llama") {
+        "llama-community"
+    } else {
+        "custom"
+    }
+}
+
+/// Non-blocking filesystem watcher notifying when any local model directory changes.
+pub struct ModelWatcher {
+    _watcher: RecommendedWatcher,
+}
+
+impl std::fmt::Debug for ModelWatcher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ModelWatcher").finish_non_exhaustive()
+    }
+}
+
+impl ModelWatcher {
+    /// Starts watching all existing scan roots and sends a ping on `tx` whenever files change.
+    pub fn start(roots: &ScanRoots, tx: mpsc::Sender<()>) -> Result<Self, ScanError> {
+        let mut watcher =
+            notify::recommended_watcher(move |res: Result<Event, notify::Error>| match res {
+                Ok(ev) => {
+                    debug!(kind = ?ev.kind, "model directory change detected");
+                    let _ = tx.try_send(());
+                }
+                Err(err) => warn!(error = %err, "filesystem watcher error"),
+            })?;
+
+        for dir in roots.existing_watch_dirs() {
+            if let Err(err) = watcher.watch(&dir, RecursiveMode::Recursive) {
+                warn!(path = %dir.display(), error = %err, "could not watch model dir");
+            }
+        }
+
+        Ok(Self { _watcher: watcher })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_minimal_gguf(name: &str, arch: &str, license: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"GGUF");
+        out.extend_from_slice(&3u32.to_le_bytes()); // version 3
+        out.extend_from_slice(&0u64.to_le_bytes()); // tensor_count
+        out.extend_from_slice(&3u64.to_le_bytes()); // kv_count
+        for (k, v) in [
+            ("general.name", name),
+            ("general.architecture", arch),
+            ("general.license", license),
+        ] {
+            out.extend_from_slice(&(k.len() as u64).to_le_bytes());
+            out.extend_from_slice(k.as_bytes());
+            out.extend_from_slice(&8u32.to_le_bytes()); // string
+            out.extend_from_slice(&(v.len() as u64).to_le_bytes());
+            out.extend_from_slice(v.as_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn scans_hf_cache_and_classifies_license_and_blobs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = tmp.path();
+        let repo = hub.join("models--qwen--Qwen2.5-0.5B");
+        let blobs = repo.join("blobs");
+        let snap = repo.join("snapshots").join("abcdef123456");
+        let refs = repo.join("refs");
+        fs::create_dir_all(&blobs).unwrap();
+        fs::create_dir_all(&snap).unwrap();
+        fs::create_dir_all(&refs).unwrap();
+
+        let fake_sha = "a".repeat(64);
+        fs::write(blobs.join(&fake_sha), b"fake-safetensors-weights").unwrap();
+        fs::write(refs.join("main"), "abcdef123456\n").unwrap();
+        fs::write(snap.join("config.json"), r#"{"model_type":"qwen2"}"#).unwrap();
+        fs::write(
+            snap.join("README.md"),
+            "---\nlicense: apache-2.0\n---\n# Qwen",
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            PathBuf::from("../../blobs").join(&fake_sha),
+            snap.join("model.safetensors"),
+        )
+        .unwrap();
+        #[cfg(not(unix))]
+        fs::write(snap.join("model.safetensors"), b"fake-safetensors-weights").unwrap();
+
+        let models = scan_huggingface_hub(hub);
+        assert_eq!(models.len(), 1);
+        let m = &models[0];
+        assert_eq!(m.hf_repo_id.as_deref(), Some("qwen/Qwen2.5-0.5B"));
+        assert_eq!(m.architecture.as_deref(), Some("qwen2"));
+        assert!(m.license.allows_auto_seed());
+        assert!(m.seeding_enabled);
+        assert!(
+            m.web_seed_url
+                .as_deref()
+                .unwrap()
+                .contains("huggingface.co/qwen/Qwen2.5-0.5B/resolve/abcdef123456/")
+        );
+        #[cfg(unix)]
+        {
+            let weights = m
+                .files
+                .iter()
+                .find(|f| f.relative_path == "model.safetensors")
+                .unwrap();
+            assert_eq!(weights.official_sha256.as_deref(), Some(fake_sha.as_str()));
+        }
+    }
+
+    #[test]
+    fn parses_gguf_header_and_respects_manual_only_license() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gguf_path = tmp.path().join("llama-3.1-8b.gguf");
+        fs::write(
+            &gguf_path,
+            build_minimal_gguf("Llama-3.1-8B", "llama", "llama3.1"),
+        )
+        .unwrap();
+
+        let models = scan_loose_or_lmstudio_dir(tmp.path(), ModelEcosystem::LmStudio);
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].display_name, "Llama-3.1-8B");
+        assert_eq!(models[0].architecture.as_deref(), Some("llama"));
+        assert!(!models[0].license.allows_auto_seed());
+        assert!(!models[0].seeding_enabled);
+    }
+}

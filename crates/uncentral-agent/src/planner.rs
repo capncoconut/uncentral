@@ -1,0 +1,1199 @@
+//! Goal-oriented planner (`uncentral_achieve`) with BLAKE3 early-cutoff state fingerprints,
+//! monotonic session revisions, `"receipt": "changed"` delta compression, and `plan_only` dry runs.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use anyhow::{Context, Result, bail};
+use futures_util::StreamExt;
+use futures_util::stream;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+use uncentral_adaptive::evaluate_budget;
+use uncentral_cache_writer::{StagedFile, commit_to_huggingface_cache, default_hf_hub_cache_dir};
+use uncentral_core::{AppConfig, NetworkMode, SeedingStrength, StealthConfig, format_bytes_human};
+use uncentral_crypto::LocalIdentity;
+use uncentral_discovery::fetch_catalog_from_relay;
+use uncentral_discovery::pirateface::lookup_pirateface_listing;
+use uncentral_hasher::{
+    TorrentProfile, apply_official_sha256_map, fetch_hf_official_sha256_map, hash_and_verify_model,
+    synthesize_hybrid_torrent_with_options,
+};
+use uncentral_platform::{AppPaths, collect_system_snapshot, detect_hash_concurrency_for_path};
+use uncentral_points::LocalPointsState;
+use uncentral_scanner::{ScanRoots, scan_all_async};
+use uncentral_storage::EncryptedStore;
+
+use crate::{AGENT_ONBOARDING_PROMPT, CARDS_COMPACT, redact_home_path};
+
+/// Zero-spawn catalog discovery mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CatalogDiscovery {
+    Cards,
+    Examples,
+    Prompt,
+    All,
+}
+
+/// Receipt verbosity mode (`changed` suppresses unchanged goal payloads on follow-up turns).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReceiptMode {
+    #[default]
+    All,
+    Changed,
+}
+
+/// Named goal verbs accepted by `uncentral_achieve`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalKind {
+    Status,
+    Scan,
+    EnsureModel,
+    Catalog,
+    Configure,
+    Panic,
+}
+
+impl GoalKind {
+    /// Canonical lowercase key used in receipts and revision fingerprints.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Status => "status",
+            Self::Scan => "scan",
+            Self::EnsureModel => "ensure_model",
+            Self::Catalog => "catalog",
+            Self::Configure => "configure",
+            Self::Panic => "panic",
+        }
+    }
+}
+
+/// Torrent layout profile selection for `scan` and `ensure_model`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileParam {
+    /// PirateFace-compatible for Hugging Face models; UncentralFast for Ollama/MLX/LM Studio/loose.
+    #[default]
+    Auto,
+    /// Force exact byte-for-byte Pirate Face (`pirateface.co`) swarm compatibility.
+    Compat,
+    /// Force high-throughput coarse-piece UncentralFast profile (4–8× smaller metadata).
+    Fast,
+}
+
+impl ProfileParam {
+    fn resolve(self, model: &uncentral_core::DetectedModel) -> TorrentProfile {
+        match self {
+            Self::Auto => TorrentProfile::default_for_model(model),
+            Self::Compat => TorrentProfile::PirateFaceCompat,
+            Self::Fast => TorrentProfile::UncentralFast,
+        }
+    }
+}
+
+/// Parameters for `scan` goal.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ScanSpec {
+    #[serde(default)]
+    pub verify: bool,
+    #[serde(default)]
+    pub online: bool,
+    #[serde(default)]
+    pub profile: ProfileParam,
+    #[serde(default)]
+    pub extra_dirs: Vec<PathBuf>,
+}
+
+/// Parameters for `ensure_model` goal (cache-first local lookup -> BEP-19 HF install).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelEnsureSpec {
+    pub repo_id: String,
+    #[serde(default = "default_rev")]
+    pub rev: String,
+    #[serde(default = "default_true")]
+    pub verify: bool,
+    #[serde(default)]
+    pub online: bool,
+    #[serde(default)]
+    pub profile: ProfileParam,
+    #[serde(default)]
+    pub extra_dirs: Vec<PathBuf>,
+}
+
+fn default_rev() -> String {
+    String::from("main")
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+/// Parameters for `catalog` goal.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CatalogQuerySpec {
+    #[serde(default)]
+    pub query: Option<String>,
+    #[serde(default)]
+    pub verified_only: bool,
+    #[serde(default = "default_catalog_limit")]
+    pub limit: usize,
+}
+
+impl Default for CatalogQuerySpec {
+    fn default() -> Self {
+        Self {
+            query: None,
+            verified_only: false,
+            limit: default_catalog_limit(),
+        }
+    }
+}
+
+const fn default_catalog_limit() -> usize {
+    20
+}
+
+/// Strength keyword accepted in JSON payloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StrengthParam {
+    Gentle,
+    Balanced,
+    Helpful,
+}
+
+impl From<StrengthParam> for SeedingStrength {
+    fn from(value: StrengthParam) -> Self {
+        match value {
+            StrengthParam::Gentle => Self::Gentle,
+            StrengthParam::Balanced => Self::Balanced,
+            StrengthParam::Helpful => Self::Helpful,
+        }
+    }
+}
+
+/// Atomic configuration mutations for `configure` goal.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ConfigureSpec {
+    #[serde(default)]
+    pub strength: Option<StrengthParam>,
+    #[serde(default)]
+    pub sharing: Option<bool>,
+    #[serde(default)]
+    pub stealth: Option<bool>,
+    #[serde(default)]
+    pub socks5_proxy: Option<String>,
+    #[serde(default)]
+    pub model_seeding: BTreeMap<String, bool>,
+}
+
+/// Unified `uncentral_achieve` request mirroring `wrong-nebula/planner`'s single-surface protocol.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AchieveRequest {
+    #[serde(default)]
+    pub catalog: Option<CatalogDiscovery>,
+    #[serde(default)]
+    pub goals: Vec<GoalKind>,
+    #[serde(default)]
+    pub scan: Option<ScanSpec>,
+    #[serde(default)]
+    pub model: Option<ModelEnsureSpec>,
+    #[serde(default)]
+    pub catalog_query: Option<CatalogQuerySpec>,
+    #[serde(default)]
+    pub configure: Option<ConfigureSpec>,
+    #[serde(default)]
+    pub plan_only: bool,
+    #[serde(default)]
+    pub revision: Option<u64>,
+    #[serde(default)]
+    pub receipt: ReceiptMode,
+    #[serde(default)]
+    pub confirm_panic: bool,
+    #[serde(default)]
+    pub rotate_identity: bool,
+}
+
+/// Deterministic, token-lean execution receipt returned by both MCP and CLI `--json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AchieveReceipt {
+    pub ok: bool,
+    pub revision: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<u64>,
+    pub plan_only: bool,
+    pub receipt_mode: ReceiptMode,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub planned: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub ran: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub unchanged: Vec<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty", default)]
+    pub results: BTreeMap<String, Value>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty", default)]
+    pub state_hashes: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub catalog: Option<Value>,
+}
+
+/// Persistent session state tracking revisions and BLAKE3 early-cutoff output fingerprints.
+#[derive(Debug, Default)]
+pub struct AgentSession {
+    revision: u64,
+    last_hashes: BTreeMap<String, String>,
+}
+
+impl AgentSession {
+    /// Creates a fresh agent session starting at revision `0`.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns the current monotonic session revision.
+    pub const fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Executes an [`AchieveRequest`] against the local Uncentral store and caches.
+    pub async fn execute(
+        &mut self,
+        req: &AchieveRequest,
+        paths: &AppPaths,
+        store: &EncryptedStore,
+        identity: &mut LocalIdentity,
+    ) -> Result<AchieveReceipt> {
+        if let Some(kind) = req.catalog {
+            return Ok(AchieveReceipt {
+                ok: true,
+                revision: self.revision,
+                expected_revision: req.revision,
+                plan_only: false,
+                receipt_mode: req.receipt,
+                planned: Vec::new(),
+                ran: Vec::new(),
+                unchanged: Vec::new(),
+                results: BTreeMap::new(),
+                state_hashes: BTreeMap::new(),
+                catalog: Some(build_catalog_payload(kind)),
+            });
+        }
+
+        if req.goals.is_empty() {
+            bail!("provide at least one goal in `goals` or request `{{\"catalog\":\"cards\"}}`");
+        }
+
+        // Canonical dependency order: configure -> scan -> ensure_model -> catalog -> status -> panic.
+        let ordered = order_goals(&req.goals);
+
+        if req.plan_only {
+            let mut planned = Vec::new();
+            let mut preview = BTreeMap::new();
+            for goal in &ordered {
+                planned.push(goal.as_str().to_owned());
+                preview.insert(
+                    goal.as_str().to_owned(),
+                    describe_plan(*goal, req, store).await?,
+                );
+            }
+            return Ok(AchieveReceipt {
+                ok: true,
+                revision: self.revision,
+                expected_revision: req.revision,
+                plan_only: true,
+                receipt_mode: req.receipt,
+                planned,
+                ran: Vec::new(),
+                unchanged: Vec::new(),
+                results: preview,
+                state_hashes: BTreeMap::new(),
+                catalog: None,
+            });
+        }
+
+        let mut ran = Vec::new();
+        let mut unchanged = Vec::new();
+        let mut results = BTreeMap::new();
+        let mut state_hashes = BTreeMap::new();
+        let mut any_changed = false;
+
+        for goal in ordered {
+            let key = goal.as_str().to_owned();
+            let value = match goal {
+                GoalKind::Configure => {
+                    let spec = req.configure.clone().unwrap_or_default();
+                    run_configure(&spec, store)?
+                }
+                GoalKind::Scan => {
+                    let spec = req.scan.clone().unwrap_or_default();
+                    run_scan(&spec, store).await?
+                }
+                GoalKind::EnsureModel => {
+                    let spec = req
+                        .model
+                        .as_ref()
+                        .context("`ensure_model` goal requires `model: {\"repo_id\": \"...\"}`")?;
+                    run_ensure_model(spec, paths, store).await?
+                }
+                GoalKind::Catalog => {
+                    let spec = req.catalog_query.clone().unwrap_or_default();
+                    run_catalog(&spec, store).await?
+                }
+                GoalKind::Status => run_status(store, identity).await?,
+                GoalKind::Panic => {
+                    if !req.confirm_panic {
+                        bail!(
+                            "`panic` is safety-gated: pass `\"confirm_panic\": true` only after explicit user confirmation"
+                        );
+                    }
+                    run_panic(req.rotate_identity, paths, store, identity)?
+                }
+            };
+
+            let digest = hash_json(&value);
+            let prev = self.last_hashes.get(&key);
+            let is_unchanged = prev.is_some_and(|h| h == &digest);
+            if !is_unchanged {
+                any_changed = true;
+            }
+            self.last_hashes.insert(key.clone(), digest.clone());
+            state_hashes.insert(key.clone(), digest);
+            ran.push(key.clone());
+
+            if req.receipt == ReceiptMode::Changed && is_unchanged {
+                unchanged.push(key);
+            } else {
+                results.insert(key, value);
+            }
+        }
+
+        if any_changed || self.revision == 0 {
+            self.revision += 1;
+        }
+
+        Ok(AchieveReceipt {
+            ok: true,
+            revision: self.revision,
+            expected_revision: req.revision,
+            plan_only: false,
+            receipt_mode: req.receipt,
+            planned: Vec::new(),
+            ran,
+            unchanged,
+            results,
+            state_hashes,
+            catalog: None,
+        })
+    }
+}
+
+fn order_goals(goals: &[GoalKind]) -> Vec<GoalKind> {
+    const ORDER: [GoalKind; 6] = [
+        GoalKind::Configure,
+        GoalKind::Scan,
+        GoalKind::EnsureModel,
+        GoalKind::Catalog,
+        GoalKind::Status,
+        GoalKind::Panic,
+    ];
+    let mut out = Vec::with_capacity(goals.len());
+    for candidate in ORDER {
+        if goals.contains(&candidate) {
+            out.push(candidate);
+        }
+    }
+    out
+}
+
+fn hash_json(value: &Value) -> String {
+    let encoded = serde_json::to_vec(value).unwrap_or_default();
+    let hash = blake3::hash(&encoded);
+    hex::encode(&hash.as_bytes()[..12])
+}
+
+fn build_catalog_payload(kind: CatalogDiscovery) -> Value {
+    let examples = json!([
+        {
+            "name": "ensure_local_or_download",
+            "request": {
+                "goals": ["ensure_model"],
+                "model": { "repo_id": "Qwen/Qwen2.5-Coder-7B-Instruct", "rev": "main", "verify": true }
+            }
+        },
+        {
+            "name": "incremental_status_delta",
+            "request": {
+                "goals": ["status"],
+                "revision": 1,
+                "receipt": "changed"
+            }
+        },
+        {
+            "name": "configure_stealth_and_scan",
+            "request": {
+                "goals": ["configure", "scan"],
+                "configure": { "strength": "gentle", "stealth": true },
+                "scan": { "verify": true, "online": false }
+            }
+        }
+    ]);
+
+    match kind {
+        CatalogDiscovery::Cards => json!({ "cards": CARDS_COMPACT }),
+        CatalogDiscovery::Examples => json!({ "examples": examples }),
+        CatalogDiscovery::Prompt => json!({ "prompt": AGENT_ONBOARDING_PROMPT }),
+        CatalogDiscovery::All => json!({
+            "cards": CARDS_COMPACT,
+            "examples": examples,
+            "prompt": AGENT_ONBOARDING_PROMPT,
+        }),
+    }
+}
+
+async fn describe_plan(
+    goal: GoalKind,
+    req: &AchieveRequest,
+    store: &EncryptedStore,
+) -> Result<Value> {
+    let config = store.load_config()?;
+    Ok(match goal {
+        GoalKind::Status => json!({
+            "action": "read_adaptive_status_and_points",
+            "mutates_state": false,
+        }),
+        GoalKind::Scan => {
+            let spec = req.scan.clone().unwrap_or_default();
+            let mut extra = config.extra_scan_dirs;
+            extra.extend(spec.extra_dirs);
+            let roots = ScanRoots::discover_default(&extra);
+            json!({
+                "action": "scan_local_model_caches",
+                "verify": spec.verify,
+                "online": spec.online,
+                "huggingface_hub_dirs": roots.huggingface_hub_dirs.iter().map(|p| redact_home_path(p)).collect::<Vec<_>>(),
+                "ollama_models_dirs": roots.ollama_models_dirs.iter().map(|p| redact_home_path(p)).collect::<Vec<_>>(),
+                "lmstudio_models_dirs": roots.lmstudio_models_dirs.iter().map(|p| redact_home_path(p)).collect::<Vec<_>>(),
+                "mutates_state": false,
+            })
+        }
+        GoalKind::EnsureModel => {
+            let spec = req
+                .model
+                .as_ref()
+                .context("`ensure_model` requires `model: {\"repo_id\": \"...\"}`")?;
+            let mut extra = config.extra_scan_dirs;
+            extra.extend(spec.extra_dirs.clone());
+            let roots = ScanRoots::discover_default(&extra);
+            let found = scan_all_async(roots).await;
+            let hit = find_local_match(&found, &spec.repo_id);
+            json!({
+                "action": if hit.is_some() { "local_cache_hit" } else { "download_via_bep19_hf_web_seed" },
+                "repo_id": spec.repo_id,
+                "rev": spec.rev,
+                "local_cache_hit": hit.is_some(),
+                "local_path": hit.map(|m| redact_home_path(&m.root_path)),
+                "target_hf_cache": redact_home_path(&default_hf_hub_cache_dir()),
+                "mutates_state": hit.is_none(),
+            })
+        }
+        GoalKind::Catalog => {
+            let spec = req.catalog_query.clone().unwrap_or_default();
+            json!({
+                "action": "query_nostr_nip94_relays",
+                "relays": config.nostr_relays,
+                "query": spec.query,
+                "verified_only": spec.verified_only,
+                "limit": spec.limit,
+                "mutates_state": false,
+            })
+        }
+        GoalKind::Configure => json!({
+            "action": "update_persisted_config",
+            "changes": req.configure,
+            "mutates_state": true,
+        }),
+        GoalKind::Panic => json!({
+            "action": "emergency_stop_and_wipe_transient_state",
+            "confirm_panic": req.confirm_panic,
+            "rotate_identity": req.rotate_identity,
+            "mutates_state": true,
+        }),
+    })
+}
+
+fn find_local_match<'a>(
+    models: &'a [uncentral_core::DetectedModel],
+    repo_id: &str,
+) -> Option<&'a uncentral_core::DetectedModel> {
+    let needle = repo_id.trim().to_ascii_lowercase();
+    models.iter().find(|m| {
+        m.hf_repo_id
+            .as_deref()
+            .is_some_and(|r| r.eq_ignore_ascii_case(&needle))
+            || m.display_name.eq_ignore_ascii_case(&needle)
+            || m.id.eq_ignore_ascii_case(&needle)
+    })
+}
+
+fn run_configure(spec: &ConfigureSpec, store: &EncryptedStore) -> Result<Value> {
+    let mut cfg = store.load_config()?;
+    if let Some(strength) = spec.strength {
+        cfg.strength = strength.into();
+    }
+    if let Some(sharing) = spec.sharing {
+        cfg.master_seeding_enabled = sharing;
+    }
+    if let Some(stealth) = spec.stealth {
+        cfg.network_mode = if stealth {
+            let mut s = StealthConfig::default();
+            if let Some(proxy) = &spec.socks5_proxy {
+                s.socks5_proxy = Some(proxy.clone());
+            }
+            NetworkMode::Stealth(s)
+        } else {
+            NetworkMode::Everyday
+        };
+    } else if let Some(proxy) = &spec.socks5_proxy
+        && let NetworkMode::Stealth(ref mut s) = cfg.network_mode
+    {
+        s.socks5_proxy = Some(proxy.clone());
+    }
+
+    store.save_config(&cfg)?;
+
+    for (model_id, enabled) in &spec.model_seeding {
+        store.set_model_seeding_override(model_id, *enabled)?;
+    }
+
+    Ok(json!({
+        "sharing_enabled": cfg.master_seeding_enabled,
+        "strength": cfg.strength.to_string().to_ascii_lowercase(),
+        "stealth": matches!(cfg.network_mode, NetworkMode::Stealth(_)),
+        "model_overrides_updated": spec.model_seeding.len(),
+    }))
+}
+
+async fn run_scan(spec: &ScanSpec, store: &EncryptedStore) -> Result<Value> {
+    let config = store.load_config()?;
+    let mut extra = config.extra_scan_dirs;
+    extra.extend(spec.extra_dirs.clone());
+    let roots = ScanRoots::discover_default(&extra);
+    let mut models = scan_all_async(roots).await;
+
+    let mut out = Vec::with_capacity(models.len());
+    for m in &mut models {
+        if let Some(override_enabled) = store.get_model_seeding_override(&m.id)? {
+            m.seeding_enabled = override_enabled;
+        }
+        let mut magnet_uri = None;
+        let mut infohash = None;
+        let mut piece_length = None;
+        let resolved_profile = spec.profile.resolve(m);
+        if spec.verify {
+            if spec.online
+                && let (Some(repo), Some(rev)) = (m.hf_repo_id.as_deref(), m.hf_revision.as_deref())
+            {
+                let map = fetch_hf_official_sha256_map(repo, rev, None).await;
+                apply_official_sha256_map(m, &map);
+            }
+            let conc = detect_hash_concurrency_for_path(&m.root_path);
+            hash_and_verify_model(m, Some(store), conc)?;
+            if let Ok(synth) =
+                synthesize_hybrid_torrent_with_options(m, Some(store), resolved_profile, conc)
+            {
+                infohash = Some(synth.infohash.canonical_id());
+                magnet_uri = Some(synth.magnet_uri);
+                piece_length = Some(synth.piece_length);
+                m.infohash = Some(synth.infohash);
+            }
+        }
+        out.push(json!({
+            "id": m.id,
+            "name": m.display_name,
+            "repo_id": m.hf_repo_id,
+            "revision": m.hf_revision,
+            "ecosystem": m.ecosystem.to_string(),
+            "root_path": redact_home_path(&m.root_path),
+            "size_bytes": m.total_bytes,
+            "size_human": format_bytes_human(m.total_bytes),
+            "files": m.files.len(),
+            "license": m.license.display_badge(),
+            "auto_seed_eligible": m.license.allows_auto_seed(),
+            "seeding_enabled": m.seeding_enabled,
+            "verification": format!("{:?}", m.verification),
+            "torrent_profile": resolved_profile.as_str(),
+            "piece_length": piece_length,
+            "infohash": infohash,
+            "magnet_uri": magnet_uri,
+        }));
+    }
+
+    Ok(json!({
+        "count": out.len(),
+        "models": out,
+    }))
+}
+
+async fn run_ensure_model(
+    spec: &ModelEnsureSpec,
+    paths: &AppPaths,
+    store: &EncryptedStore,
+) -> Result<Value> {
+    let config = store.load_config()?;
+    let mut extra = config.extra_scan_dirs.clone();
+    extra.extend(spec.extra_dirs.clone());
+    let roots = ScanRoots::discover_default(&extra);
+    let mut models = scan_all_async(roots).await;
+
+    if let Some(m) = find_local_match(&models, &spec.repo_id).cloned() {
+        let mut model = m;
+        let mut infohash = None;
+        let mut magnet_uri = None;
+        let mut piece_length = None;
+        let resolved_profile = spec.profile.resolve(&model);
+        let mut pirateface_seeders = None;
+        if spec.verify {
+            if spec.online
+                && let (Some(repo), Some(rev)) =
+                    (model.hf_repo_id.as_deref(), model.hf_revision.as_deref())
+            {
+                let map = fetch_hf_official_sha256_map(repo, rev, None).await;
+                if let Ok(Some(pf)) = lookup_pirateface_listing(repo, &config.network_mode).await {
+                    pirateface_seeders = Some(pf.seeders);
+                }
+                apply_official_sha256_map(&mut model, &map);
+            }
+            let conc = detect_hash_concurrency_for_path(&model.root_path);
+            hash_and_verify_model(&mut model, Some(store), conc)?;
+            if let Ok(synth) =
+                synthesize_hybrid_torrent_with_options(&model, Some(store), resolved_profile, conc)
+            {
+                infohash = Some(synth.infohash.canonical_id());
+                magnet_uri = Some(synth.magnet_uri);
+                piece_length = Some(synth.piece_length);
+            }
+        }
+        return Ok(json!({
+            "repo_id": spec.repo_id,
+            "rev": model.hf_revision.unwrap_or_else(|| spec.rev.clone()),
+            "cache_hit": true,
+            "ecosystem": model.ecosystem.to_string(),
+            "snapshot_path": redact_home_path(&model.root_path),
+            "size_bytes": model.total_bytes,
+            "size_human": format_bytes_human(model.total_bytes),
+            "license": model.license.display_badge(),
+            "seeding_enabled": model.seeding_enabled,
+            "verification": format!("{:?}", model.verification),
+            "torrent_profile": resolved_profile.as_str(),
+            "piece_length": piece_length,
+            "pirateface_seeders": pirateface_seeders,
+            "infohash": infohash,
+            "magnet_uri": magnet_uri,
+        }));
+    }
+
+    // Check Pirate Face fail-open for live swarm metadata & offline SHA-256 digests.
+    let pf_listing = lookup_pirateface_listing(&spec.repo_id, &config.network_mode)
+        .await
+        .ok()
+        .flatten();
+
+    // Not found locally: install directly into the native Hugging Face Hub cache via parallel
+    // multi-stream BEP-19 web seeds.
+    models.clear();
+    let snap = download_to_real_hf_cache(&spec.repo_id, &spec.rev, paths, &config).await?;
+    Ok(json!({
+        "repo_id": spec.repo_id,
+        "rev": spec.rev,
+        "cache_hit": false,
+        "ecosystem": "Hugging Face",
+        "snapshot_path": redact_home_path(&snap),
+        "verified": true,
+        "source": "parallel_range_bep19_web_seed",
+        "pirateface_match": pf_listing.as_ref().map(|pf| json!({
+            "seeders": pf.seeders,
+            "infohash": pf.hybrid_infohash().map(|h| h.canonical_id()),
+            "magnet": pf.magnet,
+        })),
+    }))
+}
+
+async fn run_catalog(spec: &CatalogQuerySpec, store: &EncryptedStore) -> Result<Value> {
+    let config = store.load_config()?;
+    let query_lc = spec.query.as_deref().map(str::to_ascii_lowercase);
+    let mut items = Vec::new();
+    let mut relay_errors = Vec::new();
+
+    for relay in &config.nostr_relays {
+        match fetch_catalog_from_relay(relay, spec.limit, &config.network_mode).await {
+            Ok(listings) => {
+                for item in listings {
+                    if let Some(ref q) = query_lc {
+                        let matches_name = item.display_name.to_ascii_lowercase().contains(q);
+                        let matches_lic = item
+                            .license
+                            .as_deref()
+                            .is_some_and(|l| l.to_ascii_lowercase().contains(q));
+                        if !matches_name && !matches_lic {
+                            continue;
+                        }
+                    }
+                    if spec.verified_only && item.infohash.v2.is_none() {
+                        continue;
+                    }
+                    items.push(json!({
+                        "name": item.display_name,
+                        "size_bytes": item.total_bytes,
+                        "size_human": format_bytes_human(item.total_bytes),
+                        "license": item.license,
+                        "infohash": item.infohash.canonical_id(),
+                        "magnet_uri": item.magnet_uri,
+                        "web_seed_url": item.web_seed_url,
+                        "relay": relay,
+                    }));
+                }
+            }
+            Err(err) => {
+                relay_errors.push(json!({ "relay": relay, "error": err.to_string() }));
+            }
+        }
+    }
+
+    Ok(json!({
+        "count": items.len(),
+        "items": items,
+        "relay_errors": relay_errors,
+    }))
+}
+
+async fn run_status(store: &EncryptedStore, identity: &LocalIdentity) -> Result<Value> {
+    let config = store.load_config()?;
+    let points: LocalPointsState = store
+        .get_encrypted_json("local_points_state")?
+        .unwrap_or_default();
+    let proofs = store.load_all_signed_proofs()?;
+    let snap = collect_system_snapshot(&config, false, 0, 0).await;
+    let budget = evaluate_budget(&snap, &[]);
+
+    Ok(json!({
+        "anonymous_id": identity.anonymous_fingerprint(),
+        "sharing_enabled": config.master_seeding_enabled,
+        "strength": config.strength.to_string().to_ascii_lowercase(),
+        "stealth": matches!(config.network_mode, NetworkMode::Stealth(_)),
+        "adaptive_reason": budget.user_facing_reason,
+        "max_upload_bps": budget.max_upload_bps,
+        "max_upload_human": format!("{}/s", format_bytes_human(budget.max_upload_bps)),
+        "month_bytes_uploaded": points.month_bytes_uploaded,
+        "month_human": format_bytes_human(points.month_bytes_uploaded),
+        "total_bytes_uploaded": points.total_bytes_uploaded,
+        "points": points.total_points_milli / 1000,
+        "streak_days": points.streak_days,
+        "badges": points.badges.len(),
+        "signed_proofs": proofs.len(),
+    }))
+}
+
+fn run_panic(
+    rotate_identity: bool,
+    paths: &AppPaths,
+    store: &EncryptedStore,
+    identity: &mut LocalIdentity,
+) -> Result<Value> {
+    let _ = std::fs::remove_dir_all(&paths.staging_dir);
+    store.wipe_transient_state()?;
+    let mut cfg = store.load_config()?;
+    cfg.master_seeding_enabled = false;
+    store.save_config(&cfg)?;
+
+    if rotate_identity {
+        let fresh = LocalIdentity::generate();
+        store.save_identity(&fresh)?;
+        *identity = fresh;
+    }
+
+    Ok(json!({
+        "panic_executed": true,
+        "sharing_enabled": false,
+        "identity_rotated": rotate_identity,
+        "anonymous_id": identity.anonymous_fingerprint(),
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct HfApiFile {
+    #[serde(rename = "type")]
+    entry_type: String,
+    path: String,
+    #[serde(default)]
+    size: u64,
+    #[serde(default)]
+    lfs: Option<HfApiLfs>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HfApiLfs {
+    oid: String,
+}
+
+const MAX_CONCURRENT_FILES: usize = 4;
+const RANGE_STREAM_THRESHOLD_BYTES: u64 = 32 * 1024 * 1024;
+const PARALLEL_RANGE_STREAMS: usize = 4;
+
+/// Streams a single file to `dest` without buffering multi-GB weights in RAM. For files `>= 32 MiB`
+/// whose origin advertises `Accept-Ranges: bytes`, splits into 4 parallel HTTP Range streams.
+async fn download_file_streaming(
+    client: &reqwest::Client,
+    url: &str,
+    dest: &std::path::Path,
+    hint_size: u64,
+) -> Result<()> {
+    if let Some(parent) = dest.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+
+    if hint_size >= RANGE_STREAM_THRESHOLD_BYTES
+        && let Ok(head) = client.head(url).send().await
+        && head.status().is_success()
+    {
+        let accepts_ranges = head
+            .headers()
+            .get(reqwest::header::ACCEPT_RANGES)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("bytes"));
+        let total = head
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(hint_size);
+
+        if accepts_ranges && total >= RANGE_STREAM_THRESHOLD_BYTES {
+            let prealloc = tokio::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(dest)
+                .await?;
+            prealloc.set_len(total).await?;
+            drop(prealloc);
+
+            let chunk_size = total.div_ceil(PARALLEL_RANGE_STREAMS as u64);
+            let mut ranges = Vec::with_capacity(PARALLEL_RANGE_STREAMS);
+            for i in 0..PARALLEL_RANGE_STREAMS {
+                let start = (i as u64) * chunk_size;
+                if start >= total {
+                    break;
+                }
+                let end = ((start + chunk_size).min(total)) - 1;
+                ranges.push((start, end));
+            }
+
+            let results: Vec<Result<()>> = stream::iter(ranges)
+                .map(|(start, end)| {
+                    let client = client.clone();
+                    let url = url.to_owned();
+                    let dest = dest.to_path_buf();
+                    async move {
+                        let resp = client
+                            .get(&url)
+                            .header(reqwest::header::RANGE, format!("bytes={start}-{end}"))
+                            .send()
+                            .await?
+                            .error_for_status()?;
+                        let mut file = tokio::fs::OpenOptions::new()
+                            .write(true)
+                            .open(&dest)
+                            .await?;
+                        file.seek(std::io::SeekFrom::Start(start)).await?;
+                        let mut body = resp.bytes_stream();
+                        while let Some(chunk) = body.next().await {
+                            let bytes = chunk?;
+                            file.write_all(&bytes).await?;
+                        }
+                        file.flush().await?;
+                        Ok(())
+                    }
+                })
+                .buffer_unordered(PARALLEL_RANGE_STREAMS)
+                .collect()
+                .await;
+
+            if results.iter().all(Result::is_ok) {
+                return Ok(());
+            }
+        }
+    }
+
+    let resp = client.get(url).send().await?.error_for_status()?;
+    let mut file = tokio::fs::File::create(dest).await?;
+    let mut body = resp.bytes_stream();
+    while let Some(chunk) = body.next().await {
+        let bytes = chunk?;
+        file.write_all(&bytes).await?;
+    }
+    file.flush().await?;
+    Ok(())
+}
+
+/// Downloads a Hugging Face repository via concurrent multi-stream BEP-19 web seeds and commits
+/// it atomically into the real local Hugging Face Hub cache (`~/.cache/huggingface/hub`).
+pub async fn download_to_real_hf_cache(
+    repo_id: &str,
+    rev: &str,
+    paths: &AppPaths,
+    config: &AppConfig,
+) -> Result<PathBuf> {
+    let mut builder = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(300))
+        .user_agent("Uncentral/0.1");
+    if let NetworkMode::Stealth(ref cfg) = config.network_mode {
+        let Some(ref proxy) = cfg.socks5_proxy else {
+            bail!(
+                "Stealth mode requires a SOCKS5 proxy (fail-closed: refusing direct Hugging Face HTTP download)"
+            );
+        };
+        let full = if proxy.contains("://") {
+            proxy.clone()
+        } else {
+            format!("socks5h://{proxy}")
+        };
+        builder = builder.proxy(reqwest::Proxy::all(&full)?);
+    }
+    let client = builder.build()?;
+
+    let repo_parts: Vec<&str> = repo_id.split('/').collect();
+    if repo_parts.len() != 2
+        || repo_parts
+            .iter()
+            .any(|p| p.is_empty() || *p == "." || *p == "..")
+        || !repo_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.'))
+    {
+        bail!("invalid Hugging Face repository id: {repo_id}");
+    }
+    if rev.is_empty()
+        || rev == "."
+        || rev == ".."
+        || rev.contains("..")
+        || !rev
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        bail!("invalid Hugging Face revision: {rev}");
+    }
+
+    let tree_url = format!("https://huggingface.co/api/models/{repo_id}/tree/{rev}?recursive=true");
+    let files: Vec<HfApiFile> = client
+        .get(&tree_url)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+
+    let staging = paths.staging_dir.join(repo_id.replace('/', "--"));
+    tokio::fs::create_dir_all(&staging).await?;
+
+    let file_entries: Vec<HfApiFile> = files
+        .into_iter()
+        .filter(|f| f.entry_type == "file")
+        .collect();
+
+    let downloaded: Vec<Result<StagedFile>> = stream::iter(file_entries)
+        .map(|entry| {
+            let client = client.clone();
+            let staging = staging.clone();
+            let repo_id = repo_id.to_owned();
+            let rev = rev.to_owned();
+            async move {
+                let dl_url = format!(
+                    "https://huggingface.co/{repo_id}/resolve/{rev}/{}",
+                    entry.path
+                );
+                let dest = staging.join(&entry.path);
+                download_file_streaming(&client, &dl_url, &dest, entry.size).await?;
+                let is_lfs = entry.lfs.is_some();
+                let expected_sha256 = entry.lfs.map(|l| l.oid);
+                Ok(StagedFile {
+                    relative_path: entry.path,
+                    staged_path: dest,
+                    expected_sha256,
+                    is_lfs,
+                })
+            }
+        })
+        .buffer_unordered(MAX_CONCURRENT_FILES)
+        .collect()
+        .await;
+
+    let mut staged = Vec::with_capacity(downloaded.len());
+    for item in downloaded {
+        staged.push(item?);
+    }
+
+    let hub_dir = default_hf_hub_cache_dir();
+    let snap = commit_to_huggingface_cache(&hub_dir, repo_id, rev, &staged)?;
+    let _ = tokio::fs::remove_dir_all(&staging).await;
+    Ok(snap)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uncentral_crypto::MasterKey;
+
+    fn test_env() -> (tempfile::TempDir, AppPaths, EncryptedStore, LocalIdentity) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = AppPaths {
+            data_dir: dir.path().join("data"),
+            cache_dir: dir.path().join("cache"),
+            runtime_dir: dir.path().join("run"),
+            staging_dir: dir.path().join("staging"),
+            db_path: dir.path().join("data/uncentral.db"),
+        };
+        paths.ensure_dirs().expect("dirs");
+        let master = MasterKey::generate();
+        let store = EncryptedStore::open_in_memory(
+            master.derive_db_key().expect("dek"),
+            master.derive_identity_wrap_key().expect("wrap"),
+        )
+        .expect("store");
+        let id = store.load_or_create_identity().expect("id");
+        (dir, paths, store, id)
+    }
+
+    #[tokio::test]
+    async fn zero_spawn_cards_and_delta_receipt_discipline() {
+        let (_dir, paths, store, mut id) = test_env();
+        let mut session = AgentSession::new();
+
+        let cards = session
+            .execute(
+                &AchieveRequest {
+                    catalog: Some(CatalogDiscovery::Cards),
+                    ..Default::default()
+                },
+                &paths,
+                &store,
+                &mut id,
+            )
+            .await
+            .expect("cards");
+        assert!(cards.ok);
+        assert_eq!(cards.revision, 0);
+        assert!(
+            cards
+                .catalog
+                .as_ref()
+                .and_then(|v| v.get("cards"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.contains("uncentral_achieve"))
+        );
+
+        // First status call populates revision 1
+        let first = session
+            .execute(
+                &AchieveRequest {
+                    goals: vec![GoalKind::Status],
+                    ..Default::default()
+                },
+                &paths,
+                &store,
+                &mut id,
+            )
+            .await
+            .expect("first status");
+        assert_eq!(first.revision, 1);
+        assert!(first.results.contains_key("status"));
+        assert_eq!(first.unchanged, Vec::<String>::new());
+
+        // Second call with receipt: "changed" suppresses identical payload!
+        let second = session
+            .execute(
+                &AchieveRequest {
+                    goals: vec![GoalKind::Status],
+                    revision: Some(first.revision),
+                    receipt: ReceiptMode::Changed,
+                    ..Default::default()
+                },
+                &paths,
+                &store,
+                &mut id,
+            )
+            .await
+            .expect("second status");
+        assert_eq!(second.revision, 1);
+        assert_eq!(second.unchanged, vec!["status"]);
+        assert!(second.results.is_empty());
+
+        // Mutating config bumps revision and emits changed delta!
+        let third = session
+            .execute(
+                &AchieveRequest {
+                    goals: vec![GoalKind::Configure, GoalKind::Status],
+                    configure: Some(ConfigureSpec {
+                        strength: Some(StrengthParam::Helpful),
+                        stealth: Some(true),
+                        ..Default::default()
+                    }),
+                    revision: Some(second.revision),
+                    receipt: ReceiptMode::Changed,
+                    ..Default::default()
+                },
+                &paths,
+                &store,
+                &mut id,
+            )
+            .await
+            .expect("configure");
+        assert_eq!(third.revision, 2);
+        assert_eq!(third.results["status"]["strength"], "helpful");
+        assert_eq!(third.results["status"]["stealth"], true);
+    }
+
+    #[tokio::test]
+    async fn panic_is_safety_gated_and_plan_only_does_not_mutate() {
+        let (_dir, paths, store, mut id) = test_env();
+        let mut session = AgentSession::new();
+
+        let err = session
+            .execute(
+                &AchieveRequest {
+                    goals: vec![GoalKind::Panic],
+                    confirm_panic: false,
+                    ..Default::default()
+                },
+                &paths,
+                &store,
+                &mut id,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("confirm_panic"));
+
+        let dry = session
+            .execute(
+                &AchieveRequest {
+                    goals: vec![GoalKind::Configure],
+                    configure: Some(ConfigureSpec {
+                        sharing: Some(false),
+                        ..Default::default()
+                    }),
+                    plan_only: true,
+                    ..Default::default()
+                },
+                &paths,
+                &store,
+                &mut id,
+            )
+            .await
+            .expect("plan_only");
+        assert!(dry.plan_only);
+        assert!(store.load_config().expect("cfg").master_seeding_enabled);
+    }
+}

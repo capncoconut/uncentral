@@ -1,0 +1,37 @@
+(version 1)
+;; Uncentral least-privilege seeder sandbox profile (macOS Seatbelt)
+(deny default)
+
+;; Allow reading system libraries, dyld cache, and basic runtime metadata
+(allow file-read-metadata)
+(allow file-read*
+    (subpath "/usr/lib")
+    (subpath "/System/Library")
+    (subpath "/Library/Preferences/SystemConfiguration")
+    (literal "/dev/urandom")
+    (literal "/dev/random")
+    (literal "/dev/null")
+    (literal "/private/etc/resolv.conf")
+    (literal "/private/etc/hosts")
+    (literal "/private/etc/ssl"))
+
+;; Explicitly parameterized read-only model roots & write staging directory
+(allow file-read* (subpath (param "MODEL_ROOT_1")))
+(allow file-read* (subpath (param "MODEL_ROOT_2")))
+(allow file-read* (subpath (param "MODEL_ROOT_3")))
+(allow file-read* (subpath (param "MODEL_ROOT_4")))
+(allow file-read* file-write* (subpath (param "STAGING_DIR")))
+(allow file-read* file-write* (literal (param "IPC_SOCKET")))
+
+;; Network: allowed for BitTorrent / WebSeed / SOCKS5 proxy; Keychain & IPC strictly denied
+(allow network-outbound)
+(allow network-inbound)
+(allow network-bind)
+(allow mach-lookup (global-name "com.apple.SystemConfiguration.configd"))
+
+;; Strictly deny process execution, Keychain, AppleEvents, and user documents
+(deny process-exec)
+(deny file-read* file-write*
+    (subpath (param "USER_DOCUMENTS"))
+    (subpath (param "USER_DESKTOP"))
+    (subpath (param "USER_KEYCHAINS")))

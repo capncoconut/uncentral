@@ -1,0 +1,183 @@
+{
+  "version": 1,
+  "icons": [
+    {
+      "id": "uncentral-seed",
+      "aliases": ["seeding", "brand"],
+      "tags": ["brand", "tray", "active", "p2p", "node"],
+      "parts": ["ring", "core", "nodes"],
+      "variants": [
+        { "size": 16, "style": "outline", "file": "uncentral-seed-16.svg", "use_sizes": [16] },
+        { "size": 24, "style": "outline", "file": "uncentral-seed-24.svg", "use_sizes": [20, 24, 32] }
+      ]
+    },
+    {
+      "id": "uncentral-idle",
+      "aliases": ["standby"],
+      "tags": ["tray", "idle", "ready"],
+      "parts": ["ring", "core"],
+      "variants": [
+        { "size": 16, "style": "outline", "file": "uncentral-idle-16.svg", "use_sizes": [16] },
+        { "size": 24, "style": "outline", "file": "uncentral-idle-24.svg", "use_sizes": [20, 24, 32] }
+      ]
+    },
+    {
+      "id": "uncentral-paused",
+      "aliases": ["pause"],
+      "tags": ["tray", "paused", "battery", "metered"],
+      "parts": ["ring", "bars"],
+      "variants": [
+        { "size": 16, "style": "outline", "file": "uncentral-paused-16.svg", "use_sizes": [16] },
+        { "size": 24, "style": "outline", "file": "uncentral-paused-24.svg", "use_sizes": [20, 24, 32] }
+      ]
+    },
+    {
+      "id": "uncentral-stealth",
+      "aliases": ["stealth", "tor", "vpn"],
+      "tags": ["tray", "privacy", "security", "shield"],
+      "parts": ["shield", "core"],
+      "variants": [
+        { "size": 16, "style": "outline", "file": "uncentral-stealth-16.svg", "use_sizes": [16] },
+        { "size": 24, "style": "outline", "file": "uncentral-stealth-24.svg", "use_sizes": [20, 24, 32] }
+      ]
+    },
+    {
+      "id": "uncentral-panic",
+      "aliases": ["panic", "stop", "alert"],
+      "tags": ["tray", "emergency", "security"],
+      "parts": ["octagon", "exclamation"],
+      "variants": [
+        { "size": 16, "style": "outline", "file": "uncentral-panic-16.svg", "use_sizes": [16] },
+        { "size": 24, "style": "outline", "file": "uncentral-panic-24.svg", "use_sizes": [20, 24, 32] }
+      ]
+    },
+    {
+      "id": "verified-shield",
+      "aliases": ["verified", "sha256"],
+      "tags": ["security", "integrity", "badge"],
+      "parts": ["shield", "check"],
+      "variants": [
+        { "size": 16, "style": "outline", "file": "verified-shield-16.svg", "use_sizes": [16] },
+        { "size": 24, "style": "outline", "file": "verified-shield-24.svg", "use_sizes": [20, 24] }
+      ]
+    },
+    {
+      "id": "magnet",
+      "aliases": ["torrent"],
+      "tags": ["bittorrent", "p2p", "link"],
+      "parts": ["u-body"],
+      "variants": [
+        { "size": 16, "style": "outline", "file": "magnet-16.svg", "use_sizes": [16] },
+        { "size": 24, "style": "outline", "file": "magnet-24.svg", "use_sizes": [20, 24] }
+      ]
+    },
+    {
+      "id": "swarm-nodes",
+      "aliases": ["mesh", "peers"],
+      "tags": ["p2p", "network", "decentralized"],
+      "parts": ["nodes", "links"],
+      "variants": [
+        { "size": 16, "style": "outline", "file": "swarm-nodes-16.svg", "use_sizes": [16] },
+        { "size": 24, "style": "outline", "file": "swarm-nodes-24.svg", "use_sizes": [20, 24] }
+      ]
+    },
+    {
+      "id": "search",
+      "aliases": ["find", "filter"],
+      "tags": ["catalog", "input"],
+      "parts": ["lens", "handle"],
+      "variants": [
+        { "size": 16, "style": "outline", "file": "search-16.svg", "use_sizes": [16] },
+        { "size": 24, "style": "outline", "file": "search-24.svg", "use_sizes": [20, 24] }
+      ]
+    },
+    {
+      "id": "copy",
+      "aliases": ["clipboard"],
+      "tags": ["action", "magnet"],
+      "parts": ["sheets"],
+      "variants": [
+        { "size": 16, "style": "outline", "file": "copy-16.svg", "use_sizes": [16] },
+        { "size": 24, "style": "outline", "file": "copy-24.svg", "use_sizes": [20, 24] }
+      ]
+    },
+    {
+      "id": "check",
+      "aliases": ["done", "confirmed"],
+      "tags": ["status", "success"],
+      "parts": ["check"],
+      "variants": [
+        { "size": 16, "style": "outline", "file": "check-16.svg", "use_sizes": [16] },
+        { "size": 24, "style": "outline", "file": "check-24.svg", "use_sizes": [20, 24] }
+      ]
+    },
+    {
+      "id": "close",
+      "aliases": ["clear", "dismiss"],
+      "tags": ["action", "dialog", "input"],
+      "parts": ["cross"],
+      "variants": [
+        { "size": 16, "style": "outline", "file": "close-16.svg", "use_sizes": [16] },
+        { "size": 24, "style": "outline", "file": "close-24.svg", "use_sizes": [20, 24] }
+      ]
+    },
+    {
+      "id": "download",
+      "aliases": ["fetch", "install-model"],
+      "tags": ["action", "cache", "webseed"],
+      "parts": ["arrow", "tray"],
+      "variants": [
+        { "size": 16, "style": "outline", "file": "download-16.svg", "use_sizes": [16] },
+        { "size": 24, "style": "outline", "file": "download-24.svg", "use_sizes": [20, 24] }
+      ]
+    },
+    {
+      "id": "relay",
+      "aliases": ["nostr", "signal"],
+      "tags": ["discovery", "network", "broadcast"],
+      "parts": ["core", "waves"],
+      "variants": [
+        { "size": 16, "style": "outline", "file": "relay-16.svg", "use_sizes": [16] },
+        { "size": 24, "style": "outline", "file": "relay-24.svg", "use_sizes": [20, 24] }
+      ]
+    },
+    {
+      "id": "sun",
+      "aliases": ["light", "day", "theme-light"],
+      "tags": ["theme", "appearance", "ui"],
+      "parts": ["core", "rays"],
+      "variants": [
+        { "size": 16, "style": "outline", "file": "sun-16.svg", "use_sizes": [16] },
+        { "size": 24, "style": "outline", "file": "sun-24.svg", "use_sizes": [20, 24] }
+      ]
+    },
+    {
+      "id": "moon",
+      "aliases": ["dark", "night", "theme-dark"],
+      "tags": ["theme", "appearance", "ui"],
+      "parts": ["crescent"],
+      "variants": [
+        { "size": 16, "style": "outline", "file": "moon-16.svg", "use_sizes": [16] },
+        { "size": 24, "style": "outline", "file": "moon-24.svg", "use_sizes": [20, 24] }
+      ]
+    }
+  ],
+  "concepts": {
+    "seeding": "uncentral-seed",
+    "standby": "uncentral-idle",
+    "paused": "uncentral-paused",
+    "stealth-mode": "uncentral-stealth",
+    "panic-stop": "uncentral-panic",
+    "verified-hash": "verified-shield",
+    "magnet-link": "magnet",
+    "peer-swarm": "swarm-nodes",
+    "find": "search",
+    "copy": "copy",
+    "confirm": "check",
+    "dismiss": "close",
+    "download-model": "download",
+    "nostr-relay": "relay",
+    "light-theme": "sun",
+    "dark-theme": "moon"
+  }
+}

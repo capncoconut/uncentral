@@ -1,0 +1,21 @@
+[package]
+name = "uncentral-libtorrent-sys"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+links = "uncentral_libtorrent_bridge"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+libtorrent = ["dep:cxx", "dep:cxx-build", "dep:pkg-config"]
+
+[dependencies]
+cxx = { workspace = true, optional = true }
+
+[build-dependencies]
+cxx-build = { workspace = true, optional = true }
+pkg-config = { workspace = true, optional = true }

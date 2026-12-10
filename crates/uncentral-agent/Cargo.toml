@@ -1,0 +1,36 @@
+[package]
+name = "uncentral-agent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Goal-oriented MCP stdio server, session delta receipts, and Pi/OMP/Hermes/Claude agent integration for Uncentral."
+
+[lints]
+workspace = true
+
+[dependencies]
+uncentral-core = { workspace = true }
+uncentral-crypto = { workspace = true }
+uncentral-storage = { workspace = true }
+uncentral-scanner = { workspace = true }
+uncentral-hasher = { workspace = true }
+uncentral-cache-writer = { workspace = true }
+uncentral-adaptive = { workspace = true }
+uncentral-points = { workspace = true }
+uncentral-discovery = { workspace = true }
+uncentral-platform = { workspace = true }
+tokio = { workspace = true }
+futures-util = { workspace = true }
+directories = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+blake3 = { workspace = true }
+hex = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

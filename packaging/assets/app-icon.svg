@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="128" y1="80" x2="896" y2="944" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#181B22"/>
+      <stop offset="100%" stop-color="#0C0E12"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="512" cy="512" r="360" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#34D399" stop-opacity="0.22"/>
+      <stop offset="65%" stop-color="#34D399" stop-opacity="0.04"/>
+      <stop offset="100%" stop-color="#34D399" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <!-- macOS squircle-proportioned tile (inset 96px padding matching Apple HIG 832x832 optical grid) -->
+  <rect x="96" y="96" width="832" height="832" rx="186" fill="url(#bg)"/>
+  <rect x="96" y="96" width="832" height="832" rx="186" fill="url(#glow)"/>
+  <rect x="104" y="104" width="816" height="816" rx="178" stroke="#2B303B" stroke-width="10"/>
+
+  <!-- Canonical Uncentral Triad + Orbital Swarm Arcs scaled cleanly to 1024x1024 -->
+  <g transform="translate(152 152) scale(30)" stroke="#34D399" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round">
+    <circle cx="12" cy="12.5" r="2.2" fill="#34D399" fill-opacity="0.26"/>
+    <circle cx="12" cy="4.6" r="1.7" fill="#0F1115"/>
+    <circle cx="18.84" cy="16.45" r="1.7" fill="#0F1115"/>
+    <circle cx="5.16" cy="16.45" r="1.7" fill="#0F1115"/>
+    <path d="M16.85 6.25A7.9 7.9 0 0 1 19.82 11.4" stroke="#E6E9EF" stroke-opacity="0.9"/>
+    <path d="M14.95 19.82A7.9 7.9 0 0 1 9.05 19.82" stroke="#E6E9EF" stroke-opacity="0.9"/>
+    <path d="M4.18 11.4A7.9 7.9 0 0 1 7.15 6.25" stroke="#E6E9EF" stroke-opacity="0.9"/>
+  </g>
+</svg>

@@ -1,0 +1,22 @@
+pkgname=uncentral-bin
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Setup-free decentralized P2P seeder for local open-weight AI models"
+arch=('x86_64' 'aarch64')
+url="https://github.com/wrong-nebula/uncentral"
+license=('Apache-2.0' 'MIT')
+depends=('gcc-libs' 'dbus' 'gtk3' 'libayatana-appindicator')
+optdepends=('libsecret: OS keyring integration')
+source_x86_64=("${url}/releases/download/v${pkgver}/Uncentral-${pkgver}-linux-x86_64.tar.gz")
+source_aarch64=("${url}/releases/download/v${pkgver}/Uncentral-${pkgver}-linux-aarch64.tar.gz")
+sha256sums_x86_64=('SKIP')
+sha256sums_aarch64=('SKIP')
+
+package() {
+  install -Dm755 bin/uncentral "${pkgdir}/usr/bin/uncentral"
+  install -Dm755 bin/uncentral-seeder "${pkgdir}/usr/bin/uncentral-seeder"
+  install -Dm755 bin/uncentral-ctl "${pkgdir}/usr/bin/uncentral-ctl"
+  install -Dm644 share/applications/uncentral.desktop "${pkgdir}/usr/share/applications/uncentral.desktop"
+  install -Dm644 share/icons/hicolor/256x256/apps/uncentral.png "${pkgdir}/usr/share/icons/hicolor/256x256/apps/uncentral.png"
+  install -Dm644 lib/systemd/user/uncentral.service "${pkgdir}/usr/lib/systemd/user/uncentral.service"
+}

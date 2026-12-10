@@ -1,0 +1,21 @@
+[Unit]
+Description=Uncentral Decentralized Open-Weight Model Seeder
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/uncentral-ctl daemon
+Restart=on-failure
+RestartSec=5
+Nice=10
+IOSchedulingClass=idle
+MemoryMax=128M
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/.cache/huggingface %h/.ollama %h/.lmstudio %h/models %h/.local/share/uncentral %h/.cache/uncentral %t
+
+[Install]
+WantedBy=default.target

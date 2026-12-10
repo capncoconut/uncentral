@@ -1,0 +1,64 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+    Name="Uncentral"
+    Manufacturer="Uncentral Contributors"
+    Version="$(var.Version)"
+    UpgradeCode="8F52E13B-29B4-4B79-9E55-68067DA2C7C1"
+    Scope="perUser">
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Uncentral is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="UncentralIcon" SourceFile="packaging\assets\uncentral.ico" />
+    <Property Id="ARPPRODUCTICON" Value="UncentralIcon" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/wrong-nebula/uncentral" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="INSTALLFOLDER" Name="Uncentral" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="AppMenuFolder" Name="Uncentral" />
+    </StandardDirectory>
+
+    <ComponentGroup Id="ProductComponents" Directory="INSTALLFOLDER">
+      <Component Id="MainBinaries" Guid="35C8650A-9141-4A1E-AB43-17F9A3D61A10">
+        <File Id="UncentralExe" Source="$(var.BinDir)\uncentral.exe" KeyPath="yes" />
+        <File Id="UncentralSeederExe" Source="$(var.BinDir)\uncentral-seeder.exe" />
+        <File Id="UncentralCtlExe" Source="$(var.BinDir)\uncentral-ctl.exe" />
+        <File Id="UncentralIcoFile" Source="packaging\assets\uncentral.ico" />
+        <Environment
+          Id="AddInstallDirToUserPath"
+          Name="PATH"
+          Value="[INSTALLFOLDER]"
+          Permanent="no"
+          Part="last"
+          Action="set"
+          System="no" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\uncentral" Value="URL:Uncentral Protocol" Type="string" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\uncentral" Name="URL Protocol" Value="" Type="string" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\uncentral\DefaultIcon" Value="[INSTALLFOLDER]uncentral.ico,0" Type="string" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\uncentral\shell\open\command" Value="&quot;[INSTALLFOLDER]uncentral.exe&quot; &quot;%1&quot;" Type="string" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="Shortcuts" Directory="AppMenuFolder">
+      <Component Id="StartMenuShortcut" Guid="A939E5B2-B99A-40E2-AC97-0D7F53042B4F">
+        <Shortcut
+          Id="UncentralStartMenuShortcut"
+          Name="Uncentral"
+          Description="Setup-free P2P open-weight AI model tray app"
+          Target="[INSTALLFOLDER]uncentral.exe"
+          WorkingDirectory="INSTALLFOLDER"
+          Icon="UncentralIcon" />
+        <RemoveFolder Id="RemoveAppMenuFolder" On="uninstall" />
+        <RegistryValue Root="HKCU" Key="Software\Uncentral" Name="installed" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <Feature Id="MainFeature" Title="Uncentral" Level="1">
+      <ComponentGroupRef Id="ProductComponents" />
+      <ComponentGroupRef Id="Shortcuts" />
+    </Feature>
+  </Package>
+</Wix>

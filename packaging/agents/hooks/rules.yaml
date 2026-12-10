@@ -1,0 +1,68 @@
+{
+  "version": "1.0",
+  "domain_anchors": [
+    "uncentral",
+    "uncentral-ctl",
+    "uncentral_achieve",
+    "open-weight",
+    "open weight",
+    "safetensors",
+    "gguf",
+    "huggingface",
+    "hugging face",
+    "hf cache",
+    "ollama",
+    "lmstudio",
+    "lm studio",
+    "mlx",
+    "seeding",
+    "web seed",
+    "bep-19",
+    "nip-94",
+    "infohash",
+    "magnet",
+    "stealth mode",
+    "panic stop",
+    "emergency stop"
+  ],
+  "negative_anchors": [
+    "css grid",
+    "sqlalchemy",
+    "react component",
+    "dockerfile",
+    "webpack",
+    "jest test"
+  ],
+  "rules": [
+    {
+      "id": "uncentral-ensure-model",
+      "keywords": ["download", "fetch", "pull", "install", "ensure", "weight", "model", "cache", "huggingface", "ollama", "mlx", "gguf", "safetensors"],
+      "min_keyword_hits": 2,
+      "weight": 8,
+      "reminder": "UNCENTRAL (cache-first model ensure): Prefer `uncentral_achieve({\"goals\":[\"ensure_model\"],\"model\":{\"repo_id\":\"<org/model>\",\"rev\":\"main\",\"verify\":true}})` or CLI `uncentral-ctl ensure <org/model> --verify --json`. Add `plan_only: true` / `--plan-only` before multi-GB downloads; checks local HF/Ollama/MLX/LM Studio caches first (0ms hit if verified)."
+    },
+    {
+      "id": "uncentral-configure-and-stealth",
+      "keywords": ["seeding", "strength", "gentle", "balanced", "helpful", "stealth", "tor", "socks5", "pause", "resume"],
+      "min_keyword_hits": 2,
+      "weight": 7,
+      "reminder": "UNCENTRAL (atomic config): Use `uncentral_achieve({\"goals\":[\"configure\",\"status\"],\"configure\":{\"strength\":\"gentle|balanced|helpful\",\"sharing\":true,\"stealth\":false},\"receipt\":\"changed\"})` or `uncentral-ctl config --strength ... --stealth on|off --json`."
+    },
+    {
+      "id": "uncentral-panic-gate",
+      "keywords": ["panic", "emergency stop", "wipe", "rotate identity"],
+      "min_keyword_hits": 1,
+      "weight": 10,
+      "reminder": "UNCENTRAL (safety gate): NEVER invoke `panic` (`confirm_panic: true`) without explicit user confirmation first."
+    },
+    {
+      "id": "uncentral-incremental-delta",
+      "keywords": ["status", "scan", "catalog", "nostr", "nip-94", "magnet", "points", "proofs"],
+      "requires_prior_turn": true,
+      "cooldown_turns": 1,
+      "min_keyword_hits": 1,
+      "weight": 6,
+      "reminder": "UNCENTRAL (delta receipt): On follow-up `uncentral_achieve` calls pass `\"revision\": <last>` and `\"receipt\": \"changed\"` so unchanged goals are omitted cleanly."
+    }
+  ]
+}

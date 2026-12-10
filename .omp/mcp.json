@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "uncentral": {
+      "command": "uncentral-ctl",
+      "args": ["mcp"]
+    }
+  }
+}
