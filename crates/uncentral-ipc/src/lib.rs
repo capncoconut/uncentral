@@ -265,5 +265,46 @@ mod tests {
             };
             assert!(verify_auth_command(&bad_cmd, &token).is_err());
         }
+
+        #[cfg(not(unix))]
+        {
+            let token = generate_session_token();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let server_token = *token;
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let first: SeederCommand = read_frame(&mut stream).await.unwrap();
+                verify_auth_command(&first, &server_token)?;
+                write_frame(
+                    &mut stream,
+                    &SeederEvent::Authenticated {
+                        pid: std::process::id(),
+                        engine_name: String::from("test-engine"),
+                    },
+                )
+                .await?;
+                Ok::<(), IpcError>(())
+            });
+
+            let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            write_frame(
+                &mut client,
+                &SeederCommand::Authenticate {
+                    token_hex: hex::encode(*token),
+                },
+            )
+            .await
+            .unwrap();
+            let resp: SeederEvent = read_frame(&mut client).await.unwrap();
+            assert!(matches!(resp, SeederEvent::Authenticated { .. }));
+            server.await.unwrap().unwrap();
+
+            let bad_cmd = SeederCommand::Authenticate {
+                token_hex: "00".repeat(32),
+            };
+            assert!(verify_auth_command(&bad_cmd, &token).is_err());
+        }
     }
 }
