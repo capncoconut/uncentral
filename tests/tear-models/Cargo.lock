@@ -3074,6 +3074,7 @@ dependencies = [
  "tracing",
  "uncentral-core",
  "uncentral-hasher",
+ "uncentral-license",
  "uncentral-points",
  "uncentral-scanner",
  "url",

@@ -5235,6 +5235,7 @@ dependencies = [
  "uncentral-core",
  "uncentral-crypto",
  "uncentral-hasher",
+ "uncentral-license",
  "uncentral-points",
  "uncentral-scanner",
  "url",
@@ -5360,6 +5361,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "uncentral-cache-writer",
  "uncentral-core",
  "uncentral-crypto",
  "uncentral-discovery",
@@ -5367,6 +5369,7 @@ dependencies = [
  "uncentral-ipc",
  "uncentral-libtorrent-sys",
  "uncentral-platform",
+ "uncentral-scanner",
  "uncentral-torrent-api",
  "url",
 ]

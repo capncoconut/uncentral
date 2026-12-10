@@ -8,7 +8,7 @@
 
 pub mod client;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -29,7 +29,9 @@ use uncentral_core::{
     VerificationStatus, format_bytes_human,
 };
 use uncentral_crypto::{LocalIdentity, generate_session_token};
-use uncentral_discovery::openface::fetch_openface_endangered;
+use uncentral_discovery::openface::{
+    OpenFaceListing, fetch_openface_endangered, select_rescue_candidates,
+};
 use uncentral_discovery::{LanCatalogBeacon, build_anonymous_nip94_model_event, publish_to_relay};
 use uncentral_hasher::{
     SynthesizedTorrent, apply_official_sha256_map, fetch_hf_official_sha256_map_for_kind,
@@ -70,6 +72,9 @@ pub struct DaemonOptions {
     pub enable_control_ipc: bool,
     /// Skip spawning `uncentral-seeder` (useful for lightweight dry-run or test environments).
     pub disable_seeder: bool,
+    /// Optional disk budget in GiB for autonomously rescuing verified, permissive-licensed
+    /// OpenFace endangered Tier-0 models/datasets (`None` = disabled).
+    pub rescue_budget_gb: Option<u64>,
 }
 
 impl Default for DaemonOptions {
@@ -84,6 +89,7 @@ impl Default for DaemonOptions {
             seeder_bin: None,
             enable_control_ipc: true,
             disable_seeder: false,
+            rescue_budget_gb: None,
         }
     }
 }
@@ -790,7 +796,10 @@ pub async fn run_control_plane(
 
     let (index_tx, mut index_rx) = mpsc::channel::<IndexUpdate>(32);
     let (dl_tx, mut dl_rx) = mpsc::channel::<DownloadUpdate>(16);
-    let (endangered_tx, mut endangered_rx) = mpsc::channel::<Vec<DaemonEndangeredEntry>>(4);
+    let (endangered_tx, mut endangered_rx) =
+        mpsc::channel::<(Vec<DaemonEndangeredEntry>, Vec<OpenFaceListing>)>(4);
+    let mut rescued_bytes_used: u64 = 0;
+    let mut rescue_attempted: HashSet<String> = HashSet::new();
 
     spawn_background_scan(
         roots.clone(),
@@ -944,9 +953,61 @@ pub async fn run_control_plane(
                     notify_ui();
                 }
             }
-            Some(entries) = endangered_rx.recv() => {
+            Some((entries, raw_listings)) = endangered_rx.recv() => {
                 if !panic_active {
                     live_swarm.endangered_openface = entries;
+                    if let Some(budget_gb) = options.rescue_budget_gb
+                        && budget_gb > 0
+                        && config.master_seeding_enabled
+                        && !live_swarm
+                            .active_downloads
+                            .iter()
+                            .any(|j| j.status == "downloading")
+                    {
+                        let max_bytes = budget_gb.saturating_mul(1024 * 1024 * 1024);
+                        let remaining = max_bytes.saturating_sub(rescued_bytes_used);
+                        if remaining > 0 {
+                            let mut installed: HashSet<String> = models
+                                .iter()
+                                .filter_map(|m| {
+                                    m.hf_repo_id.as_ref().map(|r| r.to_ascii_lowercase())
+                                })
+                                .collect();
+                            installed.extend(rescue_attempted.iter().cloned());
+                            if let Some(top) =
+                                select_rescue_candidates(&raw_listings, &installed, remaining)
+                                    .into_iter()
+                                    .next()
+                            {
+                                let size_bytes =
+                                    u64::try_from(top.manifest.total_size_bytes).unwrap_or(0);
+                                let repo_lc = top.manifest.repo_id.to_ascii_lowercase();
+                                rescue_attempted.insert(repo_lc);
+                                rescued_bytes_used = rescued_bytes_used.saturating_add(size_bytes);
+                                let is_ds = top.manifest.repo_type.eq_ignore_ascii_case("dataset");
+                                let rev = if top.manifest.revision.trim().is_empty() {
+                                    String::from("main")
+                                } else {
+                                    top.manifest.revision.clone()
+                                };
+                                info!(
+                                    repo = %top.manifest.repo_id,
+                                    size_bytes,
+                                    seeders = top.seeder_count,
+                                    "Auto-queuing verified OpenFace endangered rescue"
+                                );
+                                let _ = action_tx.try_send(ActionEnvelope {
+                                    action: ControlAction::StartDownload {
+                                        repo_id: top.manifest.repo_id,
+                                        rev,
+                                        is_dataset: is_ds,
+                                        magnet: Some(top.manifest.magnet_uri),
+                                    },
+                                    reply: None,
+                                });
+                            }
+                        }
+                    }
                     if update_view(
                         &view_state,
                         &config,
@@ -1871,12 +1932,13 @@ struct LiveSwarmState {
 
 fn spawn_openface_endangered_refresh(
     mode: NetworkMode,
-    tx: mpsc::Sender<Vec<DaemonEndangeredEntry>>,
+    tx: mpsc::Sender<(Vec<DaemonEndangeredEntry>, Vec<OpenFaceListing>)>,
 ) {
     tokio::spawn(async move {
         let Ok(items) = fetch_openface_endangered(&mode).await else {
             return;
         };
+        let mut verified_raw = Vec::new();
         let verified: Vec<DaemonEndangeredEntry> = items
             .into_iter()
             .filter_map(|item| {
@@ -1884,6 +1946,7 @@ fn spawn_openface_endangered_refresh(
                 if verified_witnesses == 0 || item.manifest.magnet_uri.trim().is_empty() {
                     return None;
                 }
+                verified_raw.push(item.clone());
                 let web_seed_url = item.manifest.safe_web_seeds().into_iter().next();
                 let summary = (!item.manifest.summary.trim().is_empty())
                     .then(|| item.manifest.summary.clone());
@@ -1904,7 +1967,7 @@ fn spawn_openface_endangered_refresh(
             })
             .collect();
         if !verified.is_empty() {
-            let _ = tx.send(verified).await;
+            let _ = tx.send((verified, verified_raw)).await;
         }
     });
 }

@@ -13,7 +13,7 @@ import {
   encodeFrame,
   readFrame,
   readTailLogLines,
-  sendDaemonRequest,
+  sendTcpFramedRequest,
 } from "./ipc.ts";
 
 function sampleSnapshot(): DaemonSnapshot {
@@ -259,9 +259,8 @@ describe("uncentral-tui", () => {
     expect(sent).toContainEqual({ cmd: "panic_stop", rotate_identity: false });
   });
 
-  test("IPC client speaks exact 4-byte BE length-prefixed JSON over Unix socket & tails logs", async () => {
+  test("IPC client speaks exact 4-byte BE length-prefixed JSON over loopback TCP & tails logs", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "uncentral-tui-test-"));
-    const sockPath = path.join(tmpDir, "uncentral-daemon.sock");
     const logPath = path.join(tmpDir, "daemon.log");
     fs.writeFileSync(logPath, "line 1\nline 2\nline 3\n", "utf8");
 
@@ -277,19 +276,13 @@ describe("uncentral-tui", () => {
       });
     });
 
-    await new Promise<void>((resolve) => server.listen(sockPath, resolve));
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    if (!addr || typeof addr === "string") {
+      throw new Error("expected TCP server address");
+    }
     try {
-      const resp = await sendDaemonRequest(
-        { cmd: "ping" },
-        {
-          cacheDir: tmpDir,
-          runtimeDir: tmpDir,
-          socketPath: sockPath,
-          endpointPath: path.join(tmpDir, "ep"),
-          logPath,
-        },
-        2000,
-      );
+      const resp = await sendTcpFramedRequest("127.0.0.1", addr.port, { cmd: "ping" }, 2000);
       expect(resp).toEqual({ status: "pong", pid: 999, uptime_secs: 42 });
     } finally {
       server.close();

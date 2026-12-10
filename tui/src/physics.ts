@@ -53,7 +53,7 @@ export interface SwarmStepInput {
 
 /** Deterministic fast PRNG so tests and visual runs stay reproducible and allocation-free. */
 function nextRand(seed: number): [number, number] {
-  const next = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+  const next = (seed * 1664525 + 1013904223) % 4294967296;
   return [next, next / 4294967296];
 }
 
@@ -117,7 +117,7 @@ export class SwarmSimulation {
       });
     }
     if (this.peers.length > targetCount) {
-      this.peers.length = targetCount;
+      this.peers = this.peers.slice(0, targetCount);
     }
 
     // 2. Peer forces: radial spring tether + mutual Coulomb repulsion + angular drift + damping

@@ -141,12 +141,19 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
           key: linux-headless-${{ matrix.arch }}
+      - name: Install native scriptc linker deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld binutils libc6-dev
       - name: Resolve version
         id: meta
         run: |
@@ -161,6 +168,12 @@ jobs:
           CARGO_DIR="${CARGO_HOME:-$HOME_DIR/.cargo}"
           export RUSTFLAGS="--remap-path-prefix=${{ github.workspace }}=/src --remap-path-prefix=${CARGO_DIR}=/cargo --remap-path-prefix=${HOME_DIR}=/home"
           cargo build --release --locked --target ${{ matrix.target }}
+      - name: Compile native standalone uncentral-tui (scriptc, zero Node.js runtime)
+        working-directory: tui
+        run: |
+          npm ci
+          npm run build:native
+          ./dist/uncentral-tui --version
       - name: Package Headless Server Tarball
         run: |
           VER="${{ steps.meta.outputs.version }}"
@@ -170,6 +183,7 @@ jobs:
           mkdir -p "${STAGE}"
           install -m 0755 "${BIN_DIR}/uncentral-ctl" "${STAGE}/uncentral-ctl"
           install -m 0755 "${BIN_DIR}/uncentral-seeder" "${STAGE}/uncentral-seeder"
+          install -m 0755 "tui/dist/uncentral-tui" "${STAGE}/uncentral-tui"
           install -m 0644 packaging/linux/uncentral.service "${STAGE}/uncentral.service"
           install -m 0644 README.md "${STAGE}/README.md"
           tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner \

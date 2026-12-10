@@ -48,6 +48,10 @@ pub struct DaemonRunArgs {
     /// Run control plane without spawning `uncentral-seeder` (dry-run / inventory-only mode).
     #[arg(long)]
     pub no_seeder: bool,
+    /// Optional disk budget in GiB for autonomously rescuing verified, permissive-licensed
+    /// OpenFace endangered Tier-0 models and datasets in the background.
+    #[arg(long)]
+    pub rescue_budget_gb: Option<u64>,
 }
 
 impl DaemonRunArgs {
@@ -62,6 +66,7 @@ impl DaemonRunArgs {
             seeder_bin: self.seeder_bin,
             enable_control_ipc: true,
             disable_seeder: self.no_seeder,
+            rescue_budget_gb: self.rescue_budget_gb,
         }
     }
 }
@@ -82,6 +87,15 @@ pub enum DaemonAction {
         /// Number of trailing lines to show.
         #[arg(long, default_value_t = 50)]
         lines: usize,
+    },
+    /// Send a single JSON `DaemonRequest` (via `--request` or stdin) over authenticated daemon IPC and write the JSON reply to stdout.
+    Rpc {
+        /// Optional JSON-encoded `DaemonRequest` (reads from stdin if omitted).
+        #[arg(long)]
+        request: Option<String>,
+        /// Request timeout in milliseconds.
+        #[arg(long, default_value_t = 3000)]
+        timeout_ms: u64,
     },
 }
 
@@ -119,7 +133,39 @@ pub async fn handle_daemon_command(
         Some(DaemonAction::Stop) => stop_running_daemon(paths, as_json).await,
         Some(DaemonAction::Status) => show_daemon_status(paths, as_json).await,
         Some(DaemonAction::Logs { lines }) => show_daemon_logs(paths, lines, as_json),
+        Some(DaemonAction::Rpc {
+            request,
+            timeout_ms,
+        }) => handle_daemon_rpc(paths, request, timeout_ms).await,
     }
+}
+
+async fn handle_daemon_rpc(
+    paths: &AppPaths,
+    request: Option<String>,
+    timeout_ms: u64,
+) -> Result<()> {
+    use std::io::Read;
+    let raw = if let Some(inline) = request {
+        inline
+    } else {
+        let mut buf = String::new();
+        std::io::stdin()
+            .take(uncentral_ipc::MAX_IPC_FRAME_BYTES as u64)
+            .read_to_string(&mut buf)
+            .context("reading DaemonRequest JSON from stdin")?;
+        buf
+    };
+    let req: DaemonRequest =
+        serde_json::from_str(raw.trim()).context("parsing DaemonRequest JSON")?;
+    let resp = send_daemon_request_with_timeout(
+        paths,
+        &req,
+        Duration::from_millis(timeout_ms.clamp(100, 30_000)),
+    )
+    .await?;
+    println!("{}", serde_json::to_string(&resp)?);
+    Ok(())
 }
 
 async fn start_detached_daemon(
@@ -188,6 +234,9 @@ async fn start_detached_daemon(
     }
     if args.no_seeder {
         cmd.arg("--no-seeder");
+    }
+    if let Some(budget_gb) = args.rescue_budget_gb {
+        cmd.arg("--rescue-budget-gb").arg(budget_gb.to_string());
     }
 
     cmd.stdin(Stdio::null())

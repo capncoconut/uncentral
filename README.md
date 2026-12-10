@@ -14,7 +14,14 @@ Download packaged apps from [GitHub Releases](https://github.com/wrong-nebula/un
 |---|---|---|
 | **macOS** (Apple Silicon & Intel) | `Uncentral-*-macos-{arm64,x86_64}.dmg` | Native menu bar app + built-in desktop UI (`WKWebView`) + `uncentral-ctl` |
 | **Windows** (x64) | `Uncentral-*-windows-x64.msi` · `*-portable.zip` | Native system tray app + built-in desktop UI (`WebView2`) + CLI |
-| **Linux** (x86_64) | `Uncentral-*-linux-x86_64.AppImage` · `uncentral_*_amd64.deb` | System tray app + built-in desktop UI (`WebKitGTK`), `.desktop`, and systemd unit |
+| **Linux Desktop** (x86_64) | `Uncentral-*-linux-x86_64.AppImage` · `uncentral_*_amd64.deb` | System tray app + built-in desktop UI (`WebKitGTK`), `.desktop`, and systemd unit |
+| **Linux Headless Server** (x86_64 & arm64) | `uncentral-headless-*-linux-{x86_64,arm64}.tar.gz` | `uncentral-ctl`, `uncentral-seeder`, native `uncentral-tui` (zero Node.js/GUI deps), systemd unit |
+
+One-line SHA-256-verified headless Linux installer (`--systemd` also enables the user service):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/wrong-nebula/uncentral/main/scripts/install.sh | bash
+```
 
 ## Interface
 
@@ -51,16 +58,17 @@ install -Dm755 target/release/uncentral-ctl target/release/uncentral-seeder ~/.l
 # Run headless daemon in foreground (for systemd, Docker, tmux)
 uncentral-ctl daemon --port 6881 --mirror-port 7869
 
-# Or manage it detached in the background
-uncentral-ctl daemon start --port 6881 --mirror-port 7869
+# Or manage it detached in the background (optionally auto-rescuing verified OpenFace Tier-0 repos within a disk budget)
+uncentral-ctl daemon start --port 6881 --mirror-port 7869 --rescue-budget-gb 50
 uncentral-ctl daemon status
 uncentral-ctl daemon logs --lines 50
 uncentral-ctl daemon stop
 
 # Live daemon inspection & controls (all support --json)
 uncentral-ctl status                 # Live PID, uptime, seeder worker, peers, upload rate, points
-uncentral-ctl watch                  # Launches interactive `uncentral-tui` if installed (or --plain ANSI loop)
+uncentral-ctl watch                  # Launches native `uncentral-tui` if installed (or --plain ANSI loop)
 uncentral-ctl openface --endangered  # Inspect pinned-Ed25519-verified OpenFace Tier-0 endangered repos
+uncentral-ctl openface --rescue --max-gb 25 --dry-run  # Plan autonomous rescue of rare verified models
 uncentral-ctl models                 # List detected & seeded models with peers, speeds, magnets
 uncentral-ctl seed <model>           # Enable seeding for a model (ID, org/repo, or unique substring)
 uncentral-ctl unseed <model>         # Disable seeding for a model
@@ -135,8 +143,8 @@ packaging/linux/build-appimage.sh 0.1.0 target/release
 # Windows (.msi + portable .zip, in PowerShell)
 .\packaging\windows\package.ps1 -Version 0.1.0 -BinDir target\release
 
-# Static IPFS / IPNS web catalog
-packaging/ipfs/publish-ipfs.sh
+# Static IPFS / IPNS web catalog (supports --ipns-key and --car export)
+scripts/publish-ipfs.sh
 ```
 
 ## Contributing & Security

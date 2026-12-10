@@ -117,30 +117,23 @@ function createDemoTransport(): { transport: DaemonTransport; initialSnapshot: D
 
   const transport: DaemonTransport = {
     async send(req: DaemonRequest): Promise<DaemonResponse> {
+      const ack = (message: string): DaemonResponse => ({
+        status: "ack",
+        message,
+        snapshot: state,
+      });
       switch (req.cmd) {
         case "get_snapshot":
           return { status: "snapshot", snapshot: state };
         case "set_sharing":
           state = { ...state, sharingEnabled: req.enabled, panicActive: false };
-          return {
-            status: "ack",
-            message: req.enabled ? "Sharing enabled (demo)" : "Sharing paused (demo)",
-            snapshot: state,
-          };
+          return ack(req.enabled ? "Sharing enabled (demo)" : "Sharing paused (demo)");
         case "set_strength":
           state = { ...state, strength: req.strength };
-          return {
-            status: "ack",
-            message: `Strength set to ${req.strength} (demo)`,
-            snapshot: state,
-          };
+          return ack(`Strength set to ${req.strength} (demo)`);
         case "set_stealth":
           state = { ...state, stealthMode: req.enabled };
-          return {
-            status: "ack",
-            message: req.enabled ? "Stealth mode enabled (demo)" : "Stealth mode disabled (demo)",
-            snapshot: state,
-          };
+          return ack(req.enabled ? "Stealth mode enabled (demo)" : "Stealth mode disabled (demo)");
         case "set_model_seeding":
           state = {
             ...state,
@@ -148,11 +141,7 @@ function createDemoTransport(): { transport: DaemonTransport; initialSnapshot: D
               m.id === req.model_query ? { ...m, seedingEnabled: req.enabled } : m,
             ),
           };
-          return {
-            status: "ack",
-            message: `Updated ${req.model_query} (demo)`,
-            snapshot: state,
-          };
+          return ack(`Updated ${req.model_query} (demo)`);
         case "start_download":
           state = {
             ...state,
@@ -168,13 +157,9 @@ function createDemoTransport(): { transport: DaemonTransport; initialSnapshot: D
               },
             ],
           };
-          return {
-            status: "ack",
-            message: `Queued ${req.repo_id} (demo)`,
-            snapshot: state,
-          };
+          return ack(`Queued ${req.repo_id} (demo)`);
         case "rescan_now":
-          return { status: "ack", message: "Rescan triggered (demo)", snapshot: state };
+          return ack("Rescan triggered (demo)");
         case "panic_stop":
           state = {
             ...state,
@@ -185,9 +170,9 @@ function createDemoTransport(): { transport: DaemonTransport; initialSnapshot: D
             totalConnectedPeers: 0,
             endangeredOpenFace: [],
           };
-          return { status: "ack", message: "Panic stop complete (demo)", snapshot: state };
+          return ack("Panic stop complete (demo)");
         default:
-          return { status: "ack", message: "OK", snapshot: state };
+          return ack("OK");
       }
     },
   };
@@ -195,7 +180,23 @@ function createDemoTransport(): { transport: DaemonTransport; initialSnapshot: D
   return { transport, initialSnapshot: state };
 }
 
+const TUI_VERSION = "0.1.5";
+
 async function main() {
+  if (process.argv.includes("--help") || process.argv.includes("-h")) {
+    process.stdout.write(
+      `uncentral-tui ${TUI_VERSION} — interactive physics terminal UI for Uncentral\n` +
+        "Usage: uncentral-tui [--demo] [--version] [--help]\n" +
+        "  --demo     Run against an in-memory simulated daemon\n" +
+        "  --version  Print version and exit\n" +
+        "  --help     Show this help message\n",
+    );
+    return;
+  }
+  if (process.argv.includes("--version") || process.argv.includes("-v")) {
+    process.stdout.write(`uncentral-tui ${TUI_VERSION}\n`);
+    return;
+  }
   const isDemo = process.argv.includes("--demo");
   const paths = resolveDaemonPaths();
   let appRef: ReturnType<typeof runApp> | null = null;
@@ -227,8 +228,12 @@ async function main() {
     initialLogs: isDemo
       ? ["[demo] uncentral-tui connected to simulated daemon", "[demo] 2 verified models hosting"]
       : readTailLogLines(paths.logPath, 200),
-    onRedraw: () => appRef?.redraw(),
-    onQuit: () => appRef?.stop(),
+    onRedraw: (): void => {
+      if (appRef) appRef.redraw();
+    },
+    onQuit: (): void => {
+      if (appRef) appRef.stop();
+    },
   });
 
   const app = runApp({
@@ -260,12 +265,15 @@ async function main() {
                   2_200_000 * Math.cos(demoTick * 1.15),
               )
             : 0;
-          controller.setSnapshot({
-            ...base,
-            uptimeSecs: base.uptimeSecs + demoTick,
-            currentUploadBps: bps,
-            sharedBytesMonth: base.sharedBytesMonth + Math.round(bps * 0.75),
-          });
+          controller.setSnapshot(
+            {
+              ...base,
+              uptimeSecs: base.uptimeSecs + demoTick,
+              currentUploadBps: bps,
+              sharedBytesMonth: base.sharedBytesMonth + Math.round(bps * 0.75),
+            },
+            undefined,
+          );
         }
       });
     } else {
@@ -273,7 +281,7 @@ async function main() {
         .send({ cmd: "get_snapshot" })
         .then((resp) => {
           if (resp.status === "snapshot") {
-            controller.setSnapshot(resp.snapshot);
+            controller.setSnapshot(resp.snapshot, undefined);
           }
         })
         .catch(() => {

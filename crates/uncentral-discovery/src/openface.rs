@@ -10,7 +10,7 @@
 //! - **Zero heartbeats / zero telemetry:** strictly read-only, routes over `socks5h://` fail-closed
 //!   in Stealth mode.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::time::Duration;
 
 use chrono::{DateTime, SubsecRound, Utc};
@@ -18,12 +18,17 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uncentral_core::{HybridInfoHash, InfoHashV1, InfoHashV2, NetworkMode};
+use uncentral_license::classify_license_str;
 use url::Url;
 
 use crate::{DiscoveryError, sanitize_public_https_url};
 
 /// Default OpenFace API origin.
 pub const OPENFACE_API_BASE: &str = "https://openface.co";
+
+/// Domain separation prefix used by OpenFace v2 (`openface.manifest.v2`) attestations.
+/// Eliminates Go `encoding/json` HTML-escaping quirks (`\u0026`) and prevents cross-version replay.
+pub const OPENFACE_V2_DOMAIN_PREFIX: &[u8] = b"openface.manifest.v2\n";
 
 /// Maximum `.torrent` download size accepted from OpenFace (32 MiB) to prevent OOM.
 const MAX_OPENFACE_TORRENT_BYTES: usize = 32 * 1024 * 1024;
@@ -143,11 +148,16 @@ impl OpenFaceManifest {
             .collect()
     }
 
-    /// Computes the exact OpenFace v1 `CanonicalDigest` (`SHA256(go_json_marshal(clone))`),
-    /// matching `pkg/manifest/manifest.go::CanonicalDigest` byte-for-byte:
-    /// - Clears `attestations = []` (omitted), `summary = ""` (omitted), `tier = 0` (emitted as `0`)
-    /// - Truncates `created_at` to UTC whole seconds RFC3339 (`"YYYY-MM-DDTHH:MM:SSZ"`)
-    /// - Applies Go's `encoding/json` HTML escaping (`&` -> `\u0026`, `<` -> `\u003c`, `>` -> `\u003e`)
+    /// Computes the canonical SHA-256 digest signed by OpenFace witness attestations:
+    /// - **`openface.manifest.v1`** (exact Go `pkg/manifest/manifest.go::CanonicalDigest` parity):
+    ///   clears `attestations = []`, `summary = ""`, `tier = 0`, truncates `created_at` to UTC
+    ///   whole seconds RFC3339, serializes compact JSON, applies Go HTML escaping (`&` -> `\u0026`,
+    ///   `<` -> `\u003c`, `>` -> `\u003e`), and returns `SHA256(go_json_bytes)`.
+    /// - **`openface.manifest.v2`** (language-neutral domain-separated format):
+    ///   same normalized fields serialized as clean RFC 8259 compact JSON (no Go HTML escaping),
+    ///   prefixed with [`OPENFACE_V2_DOMAIN_PREFIX`] (`"openface.manifest.v2\n"`), and hashed with
+    ///   SHA-256 (`SHA256(prefix || json_bytes)`).
+    /// - Any unknown `schema_version` fails closed with [`DiscoveryError::InvalidSignature`].
     pub fn canonical_digest(&self) -> Result<[u8; 32], DiscoveryError> {
         let mut clone = self.clone();
         clone.attestations.clear();
@@ -163,8 +173,19 @@ impl OpenFaceManifest {
             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
 
         let raw_json = serde_json::to_string(&clone)?;
-        let go_json = escape_go_json_html(&raw_json);
-        Ok(Sha256::digest(go_json.as_bytes()).into())
+        match clone.schema_version.as_str() {
+            "openface.manifest.v1" => {
+                let go_json = escape_go_json_html(&raw_json);
+                Ok(Sha256::digest(go_json.as_bytes()).into())
+            }
+            "openface.manifest.v2" => {
+                let mut hasher = Sha256::new();
+                hasher.update(OPENFACE_V2_DOMAIN_PREFIX);
+                hasher.update(raw_json.as_bytes());
+                Ok(hasher.finalize().into())
+            }
+            _ => Err(DiscoveryError::InvalidSignature),
+        }
     }
 
     /// Verifies a single Ed25519 witness attestation directly over `canonical_digest()`.
@@ -449,6 +470,83 @@ pub async fn fetch_openface_endangered_at(
     Ok(body.items)
 }
 
+/// Selects the highest-priority verified, permissive-licensed endangered OpenFace repositories
+/// that are not yet installed locally and fit within `max_bytes`.
+///
+/// Safety invariants:
+/// - **Pinned cryptographic verification:** rejects any listing without at least one valid
+///   Ed25519 signature from `PINNED_OPENFACE_WITNESS_KEYS`.
+/// - **Anti-malware / pickle gate:** skips repositories flagged with pickle files
+///   (`manifest.security.has_pickle_files`) or non-empty `pickle_files`.
+/// - **SPDX redistributable license gate:** only selects licenses that satisfy
+///   `uncentral_license::classify_license_str(...).allows_auto_seed()`.
+/// - **Rarity-first greedy packing:** sorts by `(seeder_count, size_bytes, repo_id)` so the
+///   rarest zero-seeder / single-seeder models are rescued first while maximizing rescued count
+///   within `max_bytes`.
+pub fn select_rescue_candidates<S: std::hash::BuildHasher>(
+    items: &[OpenFaceListing],
+    already_installed_repo_ids: &HashSet<String, S>,
+    max_bytes: u64,
+) -> Vec<OpenFaceListing> {
+    if max_bytes == 0 {
+        return Vec::new();
+    }
+    let installed_lower: HashSet<String> = already_installed_repo_ids
+        .iter()
+        .map(|r| r.trim().to_ascii_lowercase())
+        .collect();
+
+    let mut eligible: Vec<(u32, u64, &OpenFaceListing)> = items
+        .iter()
+        .filter_map(|item| {
+            let size = u64::try_from(item.manifest.total_size_bytes).ok()?;
+            if size == 0 || size > max_bytes {
+                return None;
+            }
+            if item.manifest.magnet_uri.trim().is_empty() {
+                return None;
+            }
+            if item.manifest.security.has_pickle_files
+                || !item.manifest.security.pickle_files.is_empty()
+            {
+                return None;
+            }
+            if !classify_license_str(&item.manifest.license).allows_auto_seed() {
+                return None;
+            }
+            let repo_lc = item.manifest.repo_id.trim().to_ascii_lowercase();
+            if repo_lc.is_empty() || installed_lower.contains(&repo_lc) {
+                return None;
+            }
+            if item.manifest.verified_pinned_witness_count() == 0 {
+                return None;
+            }
+            Some((item.seeder_count, size, item))
+        })
+        .collect();
+
+    eligible.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.manifest.repo_id.cmp(&b.2.manifest.repo_id))
+    });
+
+    let mut used = 0u64;
+    let mut seen_repos = HashSet::new();
+    let mut selected = Vec::new();
+    for (_, size, item) in eligible {
+        let repo_lc = item.manifest.repo_id.trim().to_ascii_lowercase();
+        if !seen_repos.insert(repo_lc) {
+            continue;
+        }
+        if used.saturating_add(size) <= max_bytes {
+            used = used.saturating_add(size);
+            selected.push(item.clone());
+        }
+    }
+    selected
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -588,5 +686,89 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[test]
+    fn select_rescue_candidates_enforces_pinned_witness_license_pickle_and_budget() {
+        let valid: OpenFaceListing =
+            serde_json::from_str(REAL_OPENFACE_QWEN3_RESPONSE).expect("parse fixture");
+
+        // Unpinned / forged attestation must be rejected
+        let mut unpinned = valid.clone();
+        unpinned.manifest.repo_id = String::from("evil/Unverified-Model");
+        unpinned.manifest.attestations.clear();
+        unpinned.seeder_count = 0;
+
+        // Pickle-flagged repo must be rejected even if attested
+        let mut pickled = valid.clone();
+        pickled.manifest.security.has_pickle_files = true;
+
+        // Non-permissive license must be rejected
+        let mut restricted = valid.clone();
+        restricted.manifest.license = String::from("cc-by-nc-4.0");
+
+        let candidates = vec![unpinned, pickled, restricted, valid.clone()];
+
+        // Tight budget smaller than 1.07 GB excludes Qwen3
+        let empty = HashSet::new();
+        assert_eq!(
+            select_rescue_candidates(&candidates, &empty, 500_000_000).len(),
+            0
+        );
+
+        // 2 GiB budget selects only the verified, permissive, pickle-free Qwen3 listing
+        let selected = select_rescue_candidates(&candidates, &empty, 2 * 1024 * 1024 * 1024);
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].manifest.repo_id, "Qwen/Qwen3-0.6B-FP8");
+
+        // Already-installed check is case-insensitive
+        let mut installed = HashSet::new();
+        installed.insert(String::from("qwen/qwen3-0.6b-fp8"));
+        assert_eq!(
+            select_rescue_candidates(&candidates, &installed, 10 * 1024 * 1024 * 1024).len(),
+            0
+        );
+    }
+
+    #[test]
+    fn openface_v2_domain_separated_attestation_verifies_and_blocks_cross_version_replay() {
+        let mut listing: OpenFaceListing =
+            serde_json::from_str(REAL_OPENFACE_QWEN3_RESPONSE).expect("parse fixture");
+        let v1_digest = listing.manifest.canonical_digest().expect("v1 digest");
+
+        // Switch schema to v2 (language-neutral, domain-separated, no Go \u0026 escaping)
+        listing.manifest.schema_version = String::from("openface.manifest.v2");
+        let v2_digest = listing.manifest.canonical_digest().expect("v2 digest");
+        assert_ne!(
+            v1_digest, v2_digest,
+            "v1 and v2 digests must be domain-separated"
+        );
+
+        // Replaying the existing v1 pinned signature onto v2 MUST fail
+        assert_eq!(listing.manifest.verified_pinned_witness_count(), 0);
+
+        // Sign v2 digest with a test witness key and verify against a pinned list
+        let witness_sk = ed25519_dalek::SigningKey::from_bytes(&[0x7Au8; 32]);
+        let witness_pk_hex = hex::encode(witness_sk.verifying_key().to_bytes());
+        let sig = witness_sk.sign(&v2_digest);
+        listing.manifest.attestations = vec![OpenFaceAttestation {
+            witness_id: String::from("openface-witness-v2"),
+            public_key_hex: witness_pk_hex.clone(),
+            signature_hex: hex::encode(sig.to_bytes()),
+            signed_at: String::from("2026-12-11T00:00:00Z"),
+        }];
+        let pinned = [("openface-witness-v2", witness_pk_hex.as_str())];
+        assert_eq!(listing.manifest.verified_witness_count_against(&pinned), 1);
+
+        // Downgrading schema_version back to v1 with the v2 signature MUST fail (replay blocked)
+        let mut downgraded = listing.manifest.clone();
+        downgraded.schema_version = String::from("openface.manifest.v1");
+        assert_eq!(downgraded.verified_witness_count_against(&pinned), 0);
+
+        // Unknown future schema version MUST fail closed
+        let mut unknown = listing.manifest.clone();
+        unknown.schema_version = String::from("openface.manifest.v99");
+        assert!(unknown.canonical_digest().is_err());
+        assert_eq!(unknown.verified_witness_count_against(&pinned), 0);
     }
 }

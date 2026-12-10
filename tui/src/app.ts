@@ -135,6 +135,15 @@ export interface UncentralTuiController {
   swarm: SwarmSimulation;
 }
 
+function maxOfArray(values: readonly number[]): number {
+  let m = 0;
+  for (let i = 0; i < values.length; i++) {
+    const v = values[i] ?? 0;
+    if (v > m) m = v;
+  }
+  return m;
+}
+
 function seedHistoryFrom(bps: number): number[] {
   if (bps <= 0) return Array.from({ length: 24 }, () => 0);
   // Seed a subtle realistic leading curve so the chart looks smooth on frame 1
@@ -173,7 +182,14 @@ export function createUncentralTui(options: UncentralTuiOptions): UncentralTuiCo
   const tabIndicatorW = createSpring(12, { stiffness: 280, damping: 24 });
   const dialogScale = createSpring(0.7, { stiffness: 320, damping: 22 });
 
-  const notifyRedraw = () => options.onRedraw?.();
+  const onRedraw = options.onRedraw;
+  const onQuit = options.onQuit;
+
+  const notifyRedraw = (): void => {
+    if (onRedraw) {
+      onRedraw();
+    }
+  };
 
   const setSnapshot = (next: DaemonSnapshot | null, errorMsg?: string) => {
     snapshot = next;
@@ -458,7 +474,7 @@ export function createUncentralTui(options: UncentralTuiOptions): UncentralTuiCo
       surface.bar(k0.x + 2, (k0.y + 2) * 2 + 1, Math.max(2, k0.columns - 4), capRatio, meta.colorNum);
 
       const hostingCount = snapshot
-        ? snapshot.models.filter((m) => m.seedingEnabled && m.magnetUri).length
+        ? snapshot.models.filter((m) => m.seedingEnabled && Boolean(m.magnetUri)).length
         : 0;
       const totalModels = Math.max(1, snapshot?.models.length ?? 1);
       surface.bar(
@@ -513,7 +529,7 @@ export function createUncentralTui(options: UncentralTuiOptions): UncentralTuiCo
         columns: Math.max(4, chartCard.columns - 4),
         rows: Math.max(2, chartCard.rows - 2),
       };
-      const peakBps = Math.max(1_000_000, snapshot?.maxUploadBps ?? 0, ...uploadHistory);
+      const peakBps = Math.max(1_000_000, Math.max(snapshot?.maxUploadBps ?? 0, maxOfArray(uploadHistory)));
       const scaledSamples = uploadHistory.map((v) => v * energy);
       surface.areaCurve(chartPlot, scaledSamples, peakBps, meta.colorNum, pulse);
     }
@@ -713,7 +729,7 @@ export function createUncentralTui(options: UncentralTuiOptions): UncentralTuiCo
     shownPeers: number,
   ) {
     const hosting = snapshot
-      ? snapshot.models.filter((m) => m.seedingEnabled && m.magnetUri).length
+      ? snapshot.models.filter((m) => m.seedingEnabled && Boolean(m.magnetUri)).length
       : 0;
 
     const specs = [
@@ -770,7 +786,7 @@ export function createUncentralTui(options: UncentralTuiOptions): UncentralTuiCo
     meta: { label: string; colorHex: `#${string}` },
   ) {
     const w = Math.max(1, card.columns - 4);
-    const peak = Math.max(0, ...uploadHistory);
+    const peak = maxOfArray(uploadHistory);
     const title = "SWARM THROUGHPUT";
     const right = `peak ${formatSpeed(peak)}`;
     text(frame, card.x + 2, card.y, title, { fg: C_FAINT, bg: C_PANEL, bold: true });
@@ -789,7 +805,7 @@ export function createUncentralTui(options: UncentralTuiOptions): UncentralTuiCo
   ) {
     const [headRow, bodyArea] = split(rect, "rows", [1, -1]);
     const liveCount = snapshot
-      ? snapshot.models.filter((m) => m.seedingEnabled && m.magnetUri).length
+      ? snapshot.models.filter((m) => m.seedingEnabled && Boolean(m.magnetUri)).length
       : 0;
     const headerLeft = snapshot?.scanning
       ? "LOCAL MODELS · INDEXING…"
@@ -991,11 +1007,12 @@ export function createUncentralTui(options: UncentralTuiOptions): UncentralTuiCo
         label: "Stealth mode (Tor / SOCKS5 only, UDP disabled)",
         checked: snapshot?.stealthMode ?? false,
         style: { bg: C_PANEL, fg: C_TEXT },
-        onCheckedChange: (checked) =>
+        onCheckedChange: (checked) => {
           dispatch(
-            { cmd: "set_stealth", enabled: checked, socks5_proxy: null },
+            { cmd: "set_stealth", enabled: checked },
             checked ? "Enabling Stealth mode…" : "Disabling Stealth mode…",
-          ),
+          );
+        },
       },
       (root) => Switch.Content(root, stealthRow),
     );
@@ -1136,7 +1153,7 @@ export function createUncentralTui(options: UncentralTuiOptions): UncentralTuiCo
       return false;
     }
     if (matchesShortcut(key, "q")) {
-      options.onQuit?.();
+      if (onQuit) onQuit();
       return true;
     }
     if (matchesShortcut(key, "1")) {
@@ -1170,7 +1187,7 @@ export function createUncentralTui(options: UncentralTuiOptions): UncentralTuiCo
     if (matchesShortcut(key, "t") && snapshot) {
       const next = !snapshot.stealthMode;
       dispatch(
-        { cmd: "set_stealth", enabled: next, socks5_proxy: null },
+        { cmd: "set_stealth", enabled: next },
         next ? "Enabling Stealth mode…" : "Disabling Stealth mode…",
       );
       return true;

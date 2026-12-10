@@ -5,10 +5,11 @@
  * 4-byte big-endian unsigned frame length (capped at 4 MiB) followed by UTF-8 JSON payload.
  */
 
-import fs from "node:fs";
-import net from "node:net";
-import os from "node:os";
-import path from "node:path";
+import { spawnSync } from "node:child_process";
+import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from "node:fs";
+import { createConnection, type Socket } from "node:net";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
 
 export const MAX_IPC_FRAME_BYTES = 4 * 1024 * 1024;
 const MAX_LOG_TAIL_BYTES = 256 * 1024;
@@ -96,7 +97,7 @@ export type DaemonRequest =
   | { cmd: "get_snapshot" }
   | { cmd: "set_sharing"; enabled: boolean }
   | { cmd: "set_strength"; strength: SeedingStrength }
-  | { cmd: "set_stealth"; enabled: boolean; socks5_proxy: string | null }
+  | { cmd: "set_stealth"; enabled: boolean; socks5_proxy?: string | null }
   | { cmd: "set_model_seeding"; model_query: string; enabled: boolean }
   | {
       cmd: "start_download";
@@ -127,26 +128,26 @@ export interface ResolvedPaths {
  * Resolves daemon runtime & cache directories matching `crates/uncentral-platform::AppPaths::resolve()`.
  */
 export function resolveDaemonPaths(env: NodeJS.ProcessEnv = process.env): ResolvedPaths {
-  const home = os.homedir();
+  const home = homedir();
   const baseOverride = env.UNCENTRAL_HOME?.trim();
   let defaultCache: string;
   let defaultRuntime: string;
 
   if (baseOverride) {
-    defaultCache = path.join(baseOverride, "cache");
-    defaultRuntime = path.join(baseOverride, "run");
+    defaultCache = join(baseOverride, "cache");
+    defaultRuntime = join(baseOverride, "run");
   } else if (process.platform === "darwin") {
-    defaultCache = path.join(home, "Library", "Caches", "org.uncentral.Uncentral");
-    defaultRuntime = path.join(defaultCache, "run");
+    defaultCache = join(home, "Library", "Caches", "org.uncentral.Uncentral");
+    defaultRuntime = join(defaultCache, "run");
   } else if (process.platform === "win32") {
-    const localAppData = env.LOCALAPPDATA?.trim() || path.join(home, "AppData", "Local");
-    defaultCache = path.join(localAppData, "uncentral", "Uncentral", "cache");
-    defaultRuntime = path.join(defaultCache, "run");
+    const localAppData = env.LOCALAPPDATA?.trim() || join(home, "AppData", "Local");
+    defaultCache = join(localAppData, "uncentral", "Uncentral", "cache");
+    defaultRuntime = join(defaultCache, "run");
   } else {
-    const xdgCache = env.XDG_CACHE_HOME?.trim() || path.join(home, ".cache");
-    defaultCache = path.join(xdgCache, "uncentral");
+    const xdgCache = env.XDG_CACHE_HOME?.trim() || join(home, ".cache");
+    defaultCache = join(xdgCache, "uncentral");
     const xdgRuntime = env.XDG_RUNTIME_DIR?.trim();
-    defaultRuntime = xdgRuntime ? path.join(xdgRuntime, "uncentral") : path.join(defaultCache, "run");
+    defaultRuntime = xdgRuntime ? join(xdgRuntime, "uncentral") : join(defaultCache, "run");
   }
 
   const cacheDir = env.UNCENTRAL_CACHE_DIR?.trim() || defaultCache;
@@ -155,9 +156,9 @@ export function resolveDaemonPaths(env: NodeJS.ProcessEnv = process.env): Resolv
   return {
     cacheDir,
     runtimeDir,
-    socketPath: path.join(runtimeDir, "uncentral-daemon.sock"),
-    endpointPath: path.join(runtimeDir, "uncentral-daemon.endpoint"),
-    logPath: path.join(cacheDir, "daemon.log"),
+    socketPath: join(runtimeDir, "uncentral-daemon.sock"),
+    endpointPath: join(runtimeDir, "uncentral-daemon.endpoint"),
+    logPath: join(cacheDir, "daemon.log"),
   };
 }
 
@@ -173,7 +174,7 @@ export function encodeFrame(value: unknown): Buffer {
 }
 
 /** Reads a single 4-byte big-endian length-prefixed JSON frame from a socket. */
-export function readFrame<T>(socket: net.Socket, timeoutMs: number): Promise<T> {
+export function readFrame<T>(socket: Socket, timeoutMs: number): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     let chunks: Buffer[] = [];
     let total = 0;
@@ -191,9 +192,6 @@ export function readFrame<T>(socket: net.Socket, timeoutMs: number): Promise<T> 
 
     const cleanup = () => {
       clearTimeout(timer);
-      socket.off("data", onData);
-      socket.off("error", onError);
-      socket.off("close", onClose);
     };
 
     const fail = (err: Error) => {
@@ -208,6 +206,7 @@ export function readFrame<T>(socket: net.Socket, timeoutMs: number): Promise<T> 
     const onClose = () => fail(new Error("daemon closed IPC socket before replying"));
 
     const onData = (chunk: Buffer) => {
+      if (settled) return;
       chunks.push(chunk);
       total += chunk.length;
 
@@ -240,46 +239,84 @@ export function readFrame<T>(socket: net.Socket, timeoutMs: number): Promise<T> 
   });
 }
 
-/** Sends one [`DaemonRequest`] to the running local Uncentral daemon over Unix socket or loopback TCP. */
+/** Sends one [`DaemonRequest`] to the running local Uncentral daemon. */
 export async function sendDaemonRequest(
   req: DaemonRequest,
   paths: ResolvedPaths = resolveDaemonPaths(),
   timeoutMs = 3000,
 ): Promise<DaemonResponse> {
-  if (process.platform !== "win32") {
-    return sendUnixRequest(paths.socketPath, req, timeoutMs);
+  if (process.platform === "win32") {
+    return sendWindowsLoopbackRequest(paths.endpointPath, req, timeoutMs);
   }
-  return sendWindowsLoopbackRequest(paths.endpointPath, req, timeoutMs);
+  return sendViaCtlRpc(req, paths, timeoutMs);
 }
 
-function sendUnixRequest(
-  socketPath: string,
+function locateCtlBinary(): string {
+  const envBin = process.env.UNCENTRAL_CTL_BIN?.trim();
+  if (envBin) return envBin;
+  const binName = process.platform === "win32" ? "uncentral-ctl.exe" : "uncentral-ctl";
+  try {
+    const sibling = join(dirname(process.execPath), binName);
+    if (existsSync(sibling)) return sibling;
+  } catch {
+    // Fall back to PATH
+  }
+  return binName;
+}
+
+/**
+ * Delegates to `uncentral-ctl daemon rpc` over stdin/stdout so both native `scriptc` binaries
+ * and Node runs reuse Rust's UID-authenticated Unix socket transport (`verify_peer_same_uid`).
+ */
+function sendViaCtlRpc(
   req: DaemonRequest,
+  _paths: ResolvedPaths,
   timeoutMs: number,
 ): Promise<DaemonResponse> {
+  const ctl = locateCtlBinary();
+  const res = spawnSync(
+    ctl,
+    ["daemon", "rpc", "--timeout-ms", String(timeoutMs), "--request", JSON.stringify(req)],
+    {
+      encoding: "utf8",
+      timeout: timeoutMs + 500,
+    },
+  );
+  if (res.error) {
+    return Promise.reject(new Error(`could not launch ${ctl}: ${res.error.message}`));
+  }
+  if (res.status !== 0) {
+    const errText = (res.stderr ?? "").trim();
+    return Promise.reject(
+      new Error(errText || `daemon RPC exited with code ${String(res.status)}`),
+    );
+  }
+  const out = (res.stdout ?? "").trim();
+  try {
+    return Promise.resolve(JSON.parse(out) as DaemonResponse);
+  } catch {
+    return Promise.reject(new Error("malformed JSON reply from daemon RPC"));
+  }
+}
+
+/** Sends a framed JSON request directly over loopback TCP (`127.0.0.1:port`). */
+export function sendTcpFramedRequest(
+  host: string,
+  port: number,
+  req: DaemonRequest,
+  timeoutMs = 3000,
+): Promise<DaemonResponse> {
   return new Promise<DaemonResponse>((resolve, reject) => {
-    const socket = net.createConnection({ path: socketPath });
-    let connected = false;
-    const connectTimer = setTimeout(() => {
-      if (!connected) {
-        socket.destroy();
-        reject(new Error(`timed out connecting to ${socketPath}`));
-      }
-    }, timeoutMs);
-
-    socket.once("error", (err) => {
-      clearTimeout(connectTimer);
-      reject(err);
+    const socket = createConnection({ host, port });
+    socket.once("error", () => {
+      reject(new Error(`failed connecting to ${host}:${port}`));
     });
-
     socket.once("connect", () => {
-      connected = true;
-      clearTimeout(connectTimer);
       try {
         socket.write(encodeFrame(req));
-      } catch (err) {
+      } catch {
         socket.destroy();
-        reject(err instanceof Error ? err : new Error(String(err)));
+        reject(new Error("failed to encode TCP daemon IPC request"));
         return;
       }
       readFrame<DaemonResponse>(socket, timeoutMs)
@@ -287,9 +324,9 @@ function sendUnixRequest(
           socket.end();
           resolve(resp);
         })
-        .catch((err) => {
+        .catch(() => {
           socket.destroy();
-          reject(err);
+          reject(new Error("failed to read TCP daemon IPC response"));
         });
     });
   });
@@ -300,7 +337,7 @@ function sendWindowsLoopbackRequest(
   req: DaemonRequest,
   timeoutMs: number,
 ): Promise<DaemonResponse> {
-  const raw = fs.readFileSync(endpointPath, "utf8");
+  const raw = readFileSync(endpointPath, "utf8");
   const lines = raw
     .split(/\r?\n/)
     .map((l) => l.trim())
@@ -317,15 +354,15 @@ function sendWindowsLoopbackRequest(
   }
 
   return new Promise<DaemonResponse>((resolve, reject) => {
-    const socket = net.createConnection({ host, port });
+    const socket = createConnection({ host, port });
     socket.once("error", reject);
     socket.once("connect", () => {
       try {
         socket.write(encodeFrame({ token }));
         socket.write(encodeFrame(req));
-      } catch (err) {
+      } catch {
         socket.destroy();
-        reject(err instanceof Error ? err : new Error(String(err)));
+        reject(new Error("failed to encode loopback daemon IPC request"));
         return;
       }
       readFrame<DaemonResponse>(socket, timeoutMs)
@@ -333,9 +370,9 @@ function sendWindowsLoopbackRequest(
           socket.end();
           resolve(resp);
         })
-        .catch((err) => {
+        .catch(() => {
           socket.destroy();
-          reject(err);
+          reject(new Error("failed to read loopback daemon IPC response"));
         });
     });
   });
@@ -344,14 +381,14 @@ function sendWindowsLoopbackRequest(
 /** Reads at most the trailing 256 KiB of `daemon.log` and returns up to `maxLines` lines. */
 export function readTailLogLines(logPath: string, maxLines = 200): string[] {
   try {
-    const stat = fs.statSync(logPath);
+    const stat = statSync(logPath);
     if (!stat.isFile() || stat.size === 0) return [];
     const readSize = Math.min(stat.size, MAX_LOG_TAIL_BYTES);
     const offset = Math.max(0, stat.size - readSize);
-    const fd = fs.openSync(logPath, "r");
+    const fd = openSync(logPath, "r");
     try {
       const buf = Buffer.allocUnsafe(readSize);
-      const bytesRead = fs.readSync(fd, buf, 0, readSize, offset);
+      const bytesRead = readSync(fd, buf, 0, readSize, offset);
       const text = buf.subarray(0, bytesRead).toString("utf8");
       const lines = text.split(/\r?\n/);
       if (offset > 0 && lines.length > 1) {
@@ -362,7 +399,7 @@ export function readTailLogLines(logPath: string, maxLines = 200): string[] {
       }
       return lines.slice(-maxLines);
     } finally {
-      fs.closeSync(fd);
+      closeSync(fd);
     }
   } catch {
     return [];

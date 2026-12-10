@@ -3,6 +3,7 @@
 
 mod daemon_cmd;
 
+use std::collections::HashSet;
 use std::io::Read;
 use std::path::PathBuf;
 
@@ -22,7 +23,9 @@ use uncentral_agent::planner::{
 use uncentral_agent::publish::{PublishOptions, publish_local_asset};
 use uncentral_agent::{AGENT_ONBOARDING_PROMPT, CARDS_COMPACT, redact_home_path};
 use uncentral_core::{SeedingStrength, format_bytes_human};
-use uncentral_discovery::openface::{fetch_openface_endangered, lookup_openface_listing};
+use uncentral_discovery::openface::{
+    fetch_openface_endangered, lookup_openface_listing, select_rescue_candidates,
+};
 use uncentral_discovery::pirateface::lookup_pirateface_listing;
 use uncentral_discovery::{
     GitHubDevicePollResult, build_leaderboard_nip78_event, fetch_github_login,
@@ -256,6 +259,15 @@ enum Commands {
         /// List endangered Tier-0 verified repositories needing seeders.
         #[arg(long)]
         endangered: bool,
+        /// Autonomously rescue verified, permissive-licensed endangered Tier-0 repos within `--max-gb`.
+        #[arg(long)]
+        rescue: bool,
+        /// Maximum disk budget in GiB for `--rescue` (defaults to 50 GiB).
+        #[arg(long, default_value_t = 50)]
+        max_gb: u64,
+        /// Preview the `--rescue` plan without downloading any files.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Download a verified model or pure-data dataset directly into the real Hugging Face cache.
     Download {
@@ -765,9 +777,133 @@ async fn run_async_command(cli: Cli) -> Result<()> {
             dataset,
             subset,
             endangered,
+            rescue,
+            max_gb,
+            dry_run,
         } => {
             let config = store.load_config()?;
-            if endangered {
+            if rescue {
+                let items = fetch_openface_endangered(&config.network_mode).await?;
+                let roots = uncentral_scanner::ScanRoots::discover_default(&config.extra_scan_dirs);
+                let local_models = uncentral_scanner::scan_all_async(roots).await;
+                let installed: HashSet<String> = local_models
+                    .iter()
+                    .filter_map(|m| m.hf_repo_id.as_ref().map(|r| r.to_ascii_lowercase()))
+                    .collect();
+                let max_bytes = max_gb.saturating_mul(1024 * 1024 * 1024);
+                let selected = select_rescue_candidates(&items, &installed, max_bytes);
+                let planned_bytes: u64 = selected
+                    .iter()
+                    .map(|c| u64::try_from(c.manifest.total_size_bytes).unwrap_or(0))
+                    .sum();
+
+                if dry_run {
+                    if cli.json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "dry_run": true,
+                                "budget_gb": max_gb,
+                                "planned_bytes": planned_bytes,
+                                "selected_count": selected.len(),
+                                "candidates": selected,
+                            }))?
+                        );
+                    } else {
+                        println!(
+                            "OpenFace rescue plan (dry-run, budget {} GiB, planned {} across {} repo(s)):",
+                            max_gb,
+                            format_bytes_human(planned_bytes),
+                            selected.len()
+                        );
+                        for item in &selected {
+                            println!(
+                                "  [rescue] {} [{}] — {} · {} seeders · {} pinned witness(es) · {}",
+                                item.manifest.repo_id,
+                                item.manifest.repo_type,
+                                format_bytes_human(
+                                    u64::try_from(item.manifest.total_size_bytes).unwrap_or(0)
+                                ),
+                                item.seeder_count,
+                                item.manifest.verified_pinned_witness_count(),
+                                item.manifest.license,
+                            );
+                        }
+                        if selected.is_empty() {
+                            println!(
+                                "  (no eligible verified permissive endangered repos fit within {max_gb} GiB)"
+                            );
+                        }
+                    }
+                } else {
+                    let mut rescued = Vec::new();
+                    let mut errors = Vec::new();
+                    for item in &selected {
+                        let is_ds = item.manifest.repo_type.eq_ignore_ascii_case("dataset");
+                        let rev = if item.manifest.revision.trim().is_empty() {
+                            "main"
+                        } else {
+                            item.manifest.revision.trim()
+                        };
+                        if !cli.json {
+                            println!(
+                                "Rescuing {} [{}] ({}, {} seeders)...",
+                                item.manifest.repo_id,
+                                item.manifest.repo_type,
+                                format_bytes_human(
+                                    u64::try_from(item.manifest.total_size_bytes).unwrap_or(0)
+                                ),
+                                item.seeder_count
+                            );
+                        }
+                        match download_magnet_to_hf_cache(
+                            &item.manifest.magnet_uri,
+                            &item.manifest.repo_id,
+                            rev,
+                            is_ds,
+                            &[],
+                            None,
+                            &paths,
+                            &config,
+                        )
+                        .await
+                        {
+                            Ok(snap) => {
+                                rescued.push(serde_json::json!({
+                                    "repo_id": item.manifest.repo_id,
+                                    "repo_type": item.manifest.repo_type,
+                                    "revision": rev,
+                                    "size_bytes": item.manifest.total_size_bytes,
+                                    "snapshot_path": redact_home_path(&snap),
+                                }));
+                            }
+                            Err(err) => {
+                                errors.push(serde_json::json!({
+                                    "repo_id": item.manifest.repo_id,
+                                    "error": err.to_string(),
+                                }));
+                            }
+                        }
+                    }
+                    if cli.json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "dry_run": false,
+                                "budget_gb": max_gb,
+                                "rescued": rescued,
+                                "errors": errors,
+                            }))?
+                        );
+                    } else {
+                        println!(
+                            "Rescue complete: {} installed into native HF cache, {} failed.",
+                            rescued.len(),
+                            errors.len()
+                        );
+                    }
+                }
+            } else if endangered {
                 let items = fetch_openface_endangered(&config.network_mode).await?;
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&items)?);
@@ -790,7 +926,7 @@ async fn run_async_command(cli: Cli) -> Result<()> {
             } else {
                 let repo = repo_id
                     .as_deref()
-                    .context("provide a <repo_id> or pass --endangered")?;
+                    .context("provide a <repo_id>, --endangered, or --rescue")?;
                 let listing =
                     lookup_openface_listing(repo, dataset, subset.as_deref(), &config.network_mode)
                         .await?;
