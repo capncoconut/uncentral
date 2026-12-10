@@ -29,14 +29,15 @@ use uncentral_core::{
     VerificationStatus, format_bytes_human,
 };
 use uncentral_crypto::{LocalIdentity, generate_session_token};
+use uncentral_discovery::openface::fetch_openface_endangered;
 use uncentral_discovery::{LanCatalogBeacon, build_anonymous_nip94_model_event, publish_to_relay};
 use uncentral_hasher::{
     SynthesizedTorrent, apply_official_sha256_map, fetch_hf_official_sha256_map_for_kind,
     hash_and_verify_model, synthesize_hybrid_torrent,
 };
 use uncentral_ipc::{
-    DaemonDownloadJob, DaemonModelSnapshot, DaemonRequest, DaemonResponse, DaemonSnapshot,
-    DaemonState, IPC_TOKEN_ENV, SeederCommand, SeederEvent, TorrentSwarmMetric,
+    DaemonDownloadJob, DaemonEndangeredEntry, DaemonModelSnapshot, DaemonRequest, DaemonResponse,
+    DaemonSnapshot, DaemonState, IPC_TOKEN_ENV, SeederCommand, SeederEvent, TorrentSwarmMetric,
     default_daemon_endpoint_path, default_daemon_pid_path, default_daemon_socket_path,
     default_socket_path, read_frame, verify_auth_command, write_frame,
 };
@@ -160,6 +161,7 @@ pub struct DaemonViewModel {
     pub models: Vec<DetectedModel>,
     pub swarm_metrics: HashMap<String, TorrentSwarmMetric>,
     pub active_downloads: Vec<DaemonDownloadJob>,
+    pub endangered_openface: Vec<DaemonEndangeredEntry>,
     pub panic_active: bool,
 }
 
@@ -189,6 +191,7 @@ impl Default for DaemonViewModel {
             models: Vec::new(),
             swarm_metrics: HashMap::new(),
             active_downloads: Vec::new(),
+            endangered_openface: Vec::new(),
             panic_active: false,
         }
     }
@@ -282,6 +285,7 @@ impl DaemonViewModel {
             scanning: self.scanning,
             models,
             active_downloads: self.active_downloads.clone(),
+            endangered_openface: self.endangered_openface.clone(),
         }
     }
 
@@ -309,8 +313,116 @@ impl DaemonViewModel {
             "scanning": snap.scanning,
             "models": snap.models,
             "activeDownloads": snap.active_downloads,
+            "endangeredOpenFace": snap.endangered_openface,
         });
         serde_json::to_string(&payload).unwrap_or_else(|_| String::from("{}"))
+    }
+}
+
+/// Tracks per-model upload byte deltas, night-window bytes, active availability, and observed
+/// seeder counts across adaptive ticks so hourly Ed25519 contribution proofs reflect real
+/// P2P seeding and remain safe across `uncentral-seeder` restarts.
+#[derive(Debug, Default, Clone)]
+pub struct EpochMetricTracker {
+    last_seeder_uploaded: HashMap<String, u64>,
+    epoch_uploaded: HashMap<String, u64>,
+    epoch_night_uploaded: HashMap<String, u64>,
+    epoch_available_ms: HashMap<String, u64>,
+    latest_seeders: HashMap<String, u32>,
+}
+
+impl EpochMetricTracker {
+    /// Resets per-worker baseline counters after `uncentral-seeder` is killed/restarted,
+    /// preserving any byte deltas already accumulated during the current epoch.
+    pub fn reset_seeder_baselines(&mut self) {
+        self.last_seeder_uploaded.clear();
+    }
+
+    /// Wipes all transient epoch accumulators (used on Panic stop).
+    pub fn clear_all(&mut self) {
+        self.last_seeder_uploaded.clear();
+        self.epoch_uploaded.clear();
+        self.epoch_night_uploaded.clear();
+        self.epoch_available_ms.clear();
+        self.latest_seeders.clear();
+    }
+
+    /// Records one non-paused adaptive-tick metrics sample from `uncentral-seeder`.
+    ///
+    /// Returns the total newly uploaded bytes observed across all active torrents during this tick.
+    pub fn record_tick(
+        &mut self,
+        active_torrents: &[TorrentSwarmMetric],
+        tick_ms: u64,
+        is_night: bool,
+    ) -> u64 {
+        let mut total_delta = 0u64;
+        for t in active_torrents {
+            let prev = self.last_seeder_uploaded.get(&t.model_id).copied();
+            let delta = match prev {
+                Some(p) if t.uploaded_bytes >= p => t.uploaded_bytes - p,
+                // Seeder restarted from 0: count the freshly observed counter cleanly.
+                Some(_) | None => t.uploaded_bytes,
+            };
+            self.last_seeder_uploaded
+                .insert(t.model_id.clone(), t.uploaded_bytes);
+            if delta > 0 {
+                let entry = self.epoch_uploaded.entry(t.model_id.clone()).or_insert(0);
+                *entry = entry.saturating_add(delta);
+                if is_night {
+                    let night = self
+                        .epoch_night_uploaded
+                        .entry(t.model_id.clone())
+                        .or_insert(0);
+                    *night = night.saturating_add(delta);
+                }
+                total_delta = total_delta.saturating_add(delta);
+            }
+            let avail = self
+                .epoch_available_ms
+                .entry(t.model_id.clone())
+                .or_insert(0);
+            *avail = avail.saturating_add(tick_ms).min(3_600_000);
+            self.latest_seeders
+                .insert(t.model_id.clone(), t.estimated_seeders.max(1));
+        }
+        total_delta
+    }
+
+    /// Drains accumulated per-model samples at the end of an hourly proof epoch.
+    pub fn drain_epoch_samples(&mut self, models: &[DetectedModel]) -> Vec<ModelEpochSample> {
+        let mut samples = Vec::new();
+        for m in models {
+            if !m.seeding_enabled || m.verification.is_corrupted() {
+                continue;
+            }
+            let Some(infohash) = m.infohash else {
+                continue;
+            };
+            let bytes_uploaded = self.epoch_uploaded.remove(&m.id).unwrap_or(0);
+            let night_bytes_uploaded = self
+                .epoch_night_uploaded
+                .remove(&m.id)
+                .unwrap_or(0)
+                .min(bytes_uploaded);
+            let available_ms = self.epoch_available_ms.remove(&m.id).unwrap_or(0);
+            if bytes_uploaded == 0 && available_ms == 0 {
+                continue;
+            }
+            let estimated_seeders = self.latest_seeders.get(&m.id).copied().unwrap_or(1).max(1);
+            samples.push(ModelEpochSample {
+                infohash_canonical: infohash.canonical_id(),
+                bytes_uploaded,
+                night_bytes_uploaded,
+                lan_bytes_uploaded: 0,
+                available_ms,
+                estimated_seeders,
+            });
+        }
+        self.epoch_uploaded.clear();
+        self.epoch_night_uploaded.clear();
+        self.epoch_available_ms.clear();
+        samples
     }
 }
 
@@ -513,6 +625,8 @@ fn locate_seeder_binary(explicit: Option<&PathBuf>) -> Result<PathBuf> {
     Ok(PathBuf::from(bin_name))
 }
 
+const ADAPTIVE_TICK_SECS: u64 = 20;
+
 /// Runs the asynchronous control-plane loop until `Shutdown` is received.
 ///
 /// Used directly by `run_headless_daemon` and optionally by GUI frontends.
@@ -675,6 +789,7 @@ pub async fn run_control_plane(
 
     let (index_tx, mut index_rx) = mpsc::channel::<IndexUpdate>(32);
     let (dl_tx, mut dl_rx) = mpsc::channel::<DownloadUpdate>(16);
+    let (endangered_tx, mut endangered_rx) = mpsc::channel::<Vec<DaemonEndangeredEntry>>(4);
 
     spawn_background_scan(
         roots.clone(),
@@ -683,10 +798,20 @@ pub async fn run_control_plane(
         config.clone(),
         index_tx.clone(),
     );
+    if !options.disable_seeder {
+        spawn_openface_endangered_refresh(config.network_mode.clone(), endangered_tx.clone());
+    }
 
-    let mut adaptive_tick = tokio::time::interval(Duration::from_secs(20));
-    let mut proof_tick = tokio::time::interval(Duration::from_secs(3600));
-    let mut last_uploaded_snapshot: u64 = 0;
+    let mut adaptive_tick = tokio::time::interval(Duration::from_secs(ADAPTIVE_TICK_SECS));
+    let mut proof_tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_secs(3600),
+        Duration::from_secs(3600),
+    );
+    let mut endangered_tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_secs(1800),
+        Duration::from_secs(1800),
+    );
+    let mut epoch_tracker = EpochMetricTracker::default();
     let mut last_sent_budget: Option<SeedingBudget> = None;
 
     loop {
@@ -792,6 +917,27 @@ pub async fn run_control_plane(
                     notify_ui();
                 }
             }
+            Some(entries) = endangered_rx.recv() => {
+                if !panic_active {
+                    live_swarm.endangered_openface = entries;
+                    if update_view(
+                        &view_state,
+                        &config,
+                        &models,
+                        &points,
+                        signed_proofs_count,
+                        &identity,
+                        &last_budget,
+                        &live_swarm,
+                        seeder.is_some(),
+                        mirror_endpoint.as_deref(),
+                        panic_active,
+                        scanning,
+                    ) {
+                        notify_ui();
+                    }
+                }
+            }
             Some(dl_update) = dl_rx.recv() => {
                 let mut should_rescan = false;
                 if let Some(job) = live_swarm
@@ -849,6 +995,7 @@ pub async fn run_control_plane(
                                         .await
                                         .ok();
                                 if seeder.is_some() {
+                                    epoch_tracker.reset_seeder_baselines();
                                     reseed_enabled_models(
                                         &models,
                                         &paths.db_path,
@@ -883,6 +1030,7 @@ pub async fn run_control_plane(
                                         .await
                                         .ok();
                                 if seeder.is_some() {
+                                    epoch_tracker.reset_seeder_baselines();
                                     reseed_enabled_models(
                                         &models,
                                         &paths.db_path,
@@ -1146,6 +1294,12 @@ pub async fn run_control_plane(
                             config.clone(),
                             index_tx.clone(),
                         );
+                        if !options.disable_seeder {
+                            spawn_openface_endangered_refresh(
+                                config.network_mode.clone(),
+                                endangered_tx.clone(),
+                            );
+                        }
                         reply_msg = Ok(String::from("Triggered local model rescan"));
                     }
                     ControlAction::PanicStop { rotate_identity } => {
@@ -1153,6 +1307,7 @@ pub async fn run_control_plane(
                         panic_active = true;
                         config.master_seeding_enabled = false;
                         live_swarm = LiveSwarmState::default();
+                        epoch_tracker.clear_all();
                         if let Some(mut s) = seeder.take() {
                             s.kill_immediately().await;
                         }
@@ -1274,14 +1429,18 @@ pub async fn run_control_plane(
                 if !last_budget.is_paused() && has_active_seeds
                     && let Some(ref mut s) = seeder
                     && let Ok(SeederEvent::MetricsSnapshot {
-                        total_uploaded_bytes,
                         current_upload_bps,
                         active_torrents,
                         ..
                     }) = s.send_command(&SeederCommand::QueryMetrics).await
                 {
-                    let delta = total_uploaded_bytes.saturating_sub(last_uploaded_snapshot);
-                    last_uploaded_snapshot = total_uploaded_bytes;
+                    let hour = Local::now().hour();
+                    let is_night = !(6..22).contains(&hour);
+                    let delta = epoch_tracker.record_tick(
+                        &active_torrents,
+                        ADAPTIVE_TICK_SECS * 1000,
+                        is_night,
+                    );
                     if delta > 0 {
                         points.month_bytes_uploaded =
                             points.month_bytes_uploaded.saturating_add(delta);
@@ -1320,22 +1479,17 @@ pub async fn run_control_plane(
                     notify_ui();
                 }
             }
+            _ = endangered_tick.tick() => {
+                if !panic_active && !options.disable_seeder {
+                    spawn_openface_endangered_refresh(
+                        config.network_mode.clone(),
+                        endangered_tx.clone(),
+                    );
+                }
+            }
             _ = proof_tick.tick() => {
-                if !panic_active && !last_budget.is_paused() {
-                    let samples: Vec<ModelEpochSample> = models
-                        .iter()
-                        .filter(|m| m.seeding_enabled && m.infohash.is_some())
-                        .map(|m| ModelEpochSample {
-                            infohash_canonical: m
-                                .infohash
-                                .map_or_else(String::new, |i| i.canonical_id()),
-                            bytes_uploaded: 0,
-                            night_bytes_uploaded: 0,
-                            lan_bytes_uploaded: 0,
-                            available_ms: 3_600_000,
-                            estimated_seeders: 1,
-                        })
-                        .collect();
+                if !panic_active {
+                    let samples = epoch_tracker.drain_epoch_samples(&models);
                     if !samples.is_empty() {
                         let now = Local::now();
                         let ym = (now.year() as u32) * 100 + now.month();
@@ -1357,6 +1511,22 @@ pub async fn run_control_plane(
                             );
                             let _ = store.put_encrypted_json("local_points_state", &points);
                             signed_proofs_count = signed_proofs_count.saturating_add(1);
+                            if update_view(
+                                &view_state,
+                                &config,
+                                &models,
+                                &points,
+                                signed_proofs_count,
+                                &identity,
+                                &last_budget,
+                                &live_swarm,
+                                seeder.is_some(),
+                                mirror_endpoint.as_deref(),
+                                panic_active,
+                                scanning,
+                            ) {
+                                notify_ui();
+                            }
                         }
                     }
                 }
@@ -1574,7 +1744,7 @@ async fn dispatch_action(
     }
 }
 
-fn resolve_model_index(models: &[DetectedModel], query: &str) -> Result<usize, String> {
+pub fn resolve_model_index(models: &[DetectedModel], query: &str) -> Result<usize, String> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
         return Err(String::from("model query cannot be empty"));
@@ -1651,6 +1821,47 @@ struct LiveSwarmState {
     total_connected_peers: u32,
     swarm_metrics: HashMap<String, TorrentSwarmMetric>,
     active_downloads: Vec<DaemonDownloadJob>,
+    endangered_openface: Vec<DaemonEndangeredEntry>,
+}
+
+fn spawn_openface_endangered_refresh(
+    mode: NetworkMode,
+    tx: mpsc::Sender<Vec<DaemonEndangeredEntry>>,
+) {
+    tokio::spawn(async move {
+        let Ok(items) = fetch_openface_endangered(&mode).await else {
+            return;
+        };
+        let verified: Vec<DaemonEndangeredEntry> = items
+            .into_iter()
+            .filter_map(|item| {
+                let verified_witnesses = item.manifest.verified_pinned_witness_count();
+                if verified_witnesses == 0 || item.manifest.magnet_uri.trim().is_empty() {
+                    return None;
+                }
+                let web_seed_url = item.manifest.safe_web_seeds().into_iter().next();
+                let summary = (!item.manifest.summary.trim().is_empty())
+                    .then(|| item.manifest.summary.clone());
+                Some(DaemonEndangeredEntry {
+                    repo_id: item.manifest.repo_id,
+                    repo_type: item.manifest.repo_type,
+                    revision: item.manifest.revision,
+                    size_bytes: u64::try_from(item.manifest.total_size_bytes).unwrap_or(0),
+                    license: item.manifest.license,
+                    seeder_count: item.seeder_count,
+                    health: item.health.unwrap_or_else(|| String::from("endangered")),
+                    verified_witnesses,
+                    infohash_v2: item.manifest.infohash_v2,
+                    magnet_uri: item.manifest.magnet_uri,
+                    web_seed_url,
+                    summary,
+                })
+            })
+            .collect();
+        if !verified.is_empty() {
+            let _ = tx.send(verified).await;
+        }
+    });
 }
 
 async fn remove_seed_from_seeder(model_id: &str, seeder: &mut Option<ManagedSeeder>) {
@@ -1932,6 +2143,7 @@ fn update_view(
         models: models.to_vec(),
         swarm_metrics: live_swarm.swarm_metrics.clone(),
         active_downloads: live_swarm.active_downloads.clone(),
+        endangered_openface: live_swarm.endangered_openface.clone(),
         panic_active,
     };
 
@@ -1994,6 +2206,76 @@ mod tests {
         assert_eq!(resolve_model_index(&models, "llama-3.1"), Ok(1));
         assert!(resolve_model_index(&models, "nonexistent").is_err());
         assert!(resolve_model_index(&models, "hf:").is_err());
+    }
+
+    #[test]
+    fn epoch_metric_tracker_accounts_deltas_night_split_and_seeder_restarts() {
+        let mut m = sample_model(
+            "hf:Qwen/Qwen3-0.6B-FP8@main",
+            "Qwen3-0.6B-FP8",
+            Some("Qwen/Qwen3-0.6B-FP8"),
+        );
+        let ih = uncentral_core::HybridInfoHash {
+            v1: None,
+            v2: Some(uncentral_core::InfoHashV2::from_bytes([0xAB; 32])),
+        };
+        m.infohash = Some(ih);
+
+        let mut tracker = EpochMetricTracker::default();
+        // Day tick: +500 MiB, 3 estimated seeders
+        let d1 = tracker.record_tick(
+            &[TorrentSwarmMetric {
+                model_id: m.id.clone(),
+                infohash_canonical: ih.canonical_id(),
+                uploaded_bytes: 500_000_000,
+                upload_bps: 10_000_000,
+                connected_peers: 2,
+                estimated_seeders: 3,
+                super_seeding: true,
+            }],
+            20_000,
+            false,
+        );
+        assert_eq!(d1, 500_000_000);
+
+        // Night tick: +200 MiB (cumulative 700 MiB), rarity drops to 1 seeder
+        let d2 = tracker.record_tick(
+            &[TorrentSwarmMetric {
+                model_id: m.id.clone(),
+                infohash_canonical: ih.canonical_id(),
+                uploaded_bytes: 700_000_000,
+                upload_bps: 5_000_000,
+                connected_peers: 1,
+                estimated_seeders: 1,
+                super_seeding: true,
+            }],
+            20_000,
+            true,
+        );
+        assert_eq!(d2, 200_000_000);
+
+        // Simulated seeder worker restart (counter resets to 100 MiB during night)
+        let d3 = tracker.record_tick(
+            &[TorrentSwarmMetric {
+                model_id: m.id.clone(),
+                infohash_canonical: ih.canonical_id(),
+                uploaded_bytes: 100_000_000,
+                upload_bps: 2_000_000,
+                connected_peers: 1,
+                estimated_seeders: 2,
+                super_seeding: true,
+            }],
+            20_000,
+            true,
+        );
+        assert_eq!(d3, 100_000_000);
+
+        let samples = tracker.drain_epoch_samples(&[m]);
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0].bytes_uploaded, 800_000_000);
+        assert_eq!(samples[0].night_bytes_uploaded, 300_000_000);
+        assert_eq!(samples[0].available_ms, 60_000);
+        assert_eq!(samples[0].estimated_seeders, 2);
     }
 
     #[tokio::test]

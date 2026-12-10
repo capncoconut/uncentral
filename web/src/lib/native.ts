@@ -35,6 +35,21 @@ export interface NativeModelSnapshot {
   webSeedUrl?: string;
 }
 
+export interface NativeEndangeredEntry {
+  repoId: string;
+  repoType: "model" | "dataset" | string;
+  revision: string;
+  sizeBytes: number;
+  license: string;
+  seederCount: number;
+  health: string;
+  verifiedWitnesses: number;
+  infohashV2: string;
+  magnetUri: string;
+  webSeedUrl?: string;
+  summary?: string;
+}
+
 export interface NativeDesktopSnapshot {
   headline: string;
   adaptiveReason: string;
@@ -51,6 +66,7 @@ export interface NativeDesktopSnapshot {
   scanning: boolean;
   models: NativeModelSnapshot[];
   activeDownloads?: NativeDownloadJob[];
+  endangeredOpenFace?: NativeEndangeredEntry[];
 }
 
 export type NativeDesktopAction =

@@ -14,6 +14,11 @@ export interface CatalogModel {
   infohashV2?: string;
   pubkey: string;
   createdAt: number;
+  source?: "local" | "nostr" | "openface";
+  endangered?: boolean;
+  seederCount?: number;
+  verifiedWitnesses?: number;
+  summary?: string;
 }
 
 export const DEFAULT_RELAYS = [

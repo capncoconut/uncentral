@@ -301,6 +301,24 @@ pub struct DaemonModelSnapshot {
     pub web_seed_url: Option<String>,
 }
 
+/// Pinned-witness-verified endangered OpenFace Tier-0 model or dataset surfaced for rescue seeding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonEndangeredEntry {
+    pub repo_id: String,
+    pub repo_type: String,
+    pub revision: String,
+    pub size_bytes: u64,
+    pub license: String,
+    pub seeder_count: u32,
+    pub health: String,
+    pub verified_witnesses: usize,
+    pub infohash_v2: String,
+    pub magnet_uri: String,
+    pub web_seed_url: Option<String>,
+    pub summary: Option<String>,
+}
+
 /// Full zero-PII live snapshot of the running Uncentral daemon.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -330,6 +348,8 @@ pub struct DaemonSnapshot {
     pub scanning: bool,
     pub models: Vec<DaemonModelSnapshot>,
     pub active_downloads: Vec<DaemonDownloadJob>,
+    #[serde(default)]
+    pub endangered_openface: Vec<DaemonEndangeredEntry>,
 }
 
 /// Control requests sent from `uncentral-ctl` to a running headless daemon.

@@ -59,6 +59,7 @@
   import {
     DEFAULT_RELAYS,
     formatBytes,
+    isPermissiveLicense,
     subscribeCatalog,
     type CatalogModel,
   } from "./lib/nostr";
@@ -110,6 +111,7 @@
         name: m.name,
         repoId: m.repoId,
         revision: m.revision,
+        isDataset: m.ecosystem === "Hugging Face Dataset",
         sizeBytes: m.sizeBytes,
         license: m.license,
         autoSeedEligible: m.autoSeedEligible,
@@ -119,13 +121,45 @@
         webSeedUrl: m.webSeedUrl,
         pubkey: nativeSnapshot?.identityFingerprint ?? "local",
         createdAt: Math.floor(Date.now() / 1000),
+        source: "local" as const,
+      }))
+  );
+
+  const openFaceCatalogModels = $derived<CatalogModel[]>(
+    (nativeSnapshot?.endangeredOpenFace ?? [])
+      .filter((e) => e.verifiedWitnesses > 0 && Boolean(e.magnetUri))
+      .map((e, idx) => ({
+        id: `openface:${e.repoType}:${e.repoId}@${e.revision}`,
+        name: e.repoId,
+        repoId: e.repoId,
+        revision: e.revision,
+        isDataset: e.repoType === "dataset",
+        sizeBytes: e.sizeBytes,
+        license: e.license || "unknown",
+        autoSeedEligible: isPermissiveLicense(e.license || ""),
+        verified: e.verifiedWitnesses > 0,
+        infohashV2: e.infohashV2,
+        magnetUri: e.magnetUri,
+        webSeedUrl: e.webSeedUrl,
+        pubkey: "openface-witness",
+        createdAt: Math.floor(Date.now() / 1000) - idx,
+        source: "openface" as const,
+        endangered: true,
+        seederCount: e.seederCount,
+        verifiedWitnesses: e.verifiedWitnesses,
+        summary: e.summary,
       }))
   );
 
   const models = $derived.by(() => {
     const seen = new Set<string>();
     const merged: CatalogModel[] = [];
-    for (const m of [...nativeCatalogModels, ...discoveredModels, ...initialModels]) {
+    for (const m of [
+      ...nativeCatalogModels,
+      ...openFaceCatalogModels,
+      ...discoveredModels,
+      ...initialModels,
+    ]) {
       if (!seen.has(m.magnetUri)) {
         seen.add(m.magnetUri);
         merged.push(m);
@@ -225,16 +259,20 @@
     models.filter((m) => {
       if (verifiedOnly && !m.verified) return false;
       if (licenseFilter === "permissive" && !m.autoSeedEligible) return false;
+      if (licenseFilter === "endangered" && !m.endangered) return false;
       if (licenseFilter === "manual" && m.autoSeedEligible) return false;
       const q = query.trim().toLowerCase();
       if (!q) return true;
       return (
         m.name.toLowerCase().includes(q) ||
         (m.repoId ?? "").toLowerCase().includes(q) ||
-        m.license.toLowerCase().includes(q)
+        m.license.toLowerCase().includes(q) ||
+        (m.summary ?? "").toLowerCase().includes(q)
       );
     })
   );
+
+  const endangeredCount = $derived(models.filter((m) => m.endangered).length);
 
   const nodeRunning = $derived(sharingEnabled && !panicTriggered);
 
@@ -400,7 +438,7 @@
   }
 
   function startCatalogInstall(model: CatalogModel) {
-    const isDataset = model.name.startsWith("dataset:");
+    const isDataset = Boolean(model.isDataset) || model.name.startsWith("dataset:");
     const repoId = (model.repoId ?? model.name).replace(/^dataset:/, "");
     postNativeAction({
       type: "download",
@@ -708,6 +746,11 @@
             <SegmentedControlIndicator />
             <SegmentedControlItem value="all">All</SegmentedControlItem>
             <SegmentedControlItem value="permissive">Auto-seed</SegmentedControlItem>
+            {#if endangeredCount > 0}
+              <SegmentedControlItem value="endangered">
+                Endangered ({endangeredCount})
+              </SegmentedControlItem>
+            {/if}
             <SegmentedControlItem value="manual">Manual-only</SegmentedControlItem>
           </SegmentedControl>
         </Field>
@@ -740,13 +783,13 @@
       {:else}
         <div class="catalog-grid">
           {#each filtered as model (model.id)}
-            <article class="model-card">
+            <article class="model-card" data-endangered={model.endangered ? "" : undefined}>
               <div class="card-header">
                 <h2>{model.name}</h2>
                 {#if model.verified}
                   <span class="pill verified">
                     <Icon name="verified-shield" size={16} tone="green" />
-                    <span>Verified</span>
+                    <span>{model.source === "openface" ? "OpenFace Witness" : "Verified"}</span>
                   </span>
                 {/if}
               </div>
@@ -757,13 +800,29 @@
                 <span class="pill" data-auto={model.autoSeedEligible ? "" : undefined}>
                   {model.license}
                 </span>
+                {#if model.isDataset}
+                  <span class="pill dataset-pill">Dataset</span>
+                {/if}
+                {#if model.subset}
+                  <span class="pill">{model.subset}</span>
+                {/if}
+                {#if model.endangered}
+                  <span class="pill rare">
+                    Endangered · {model.seederCount ?? 0}
+                    {(model.seederCount ?? 0) === 1 ? " seeder" : " seeders"}
+                  </span>
+                {/if}
               </div>
+
+              {#if model.summary}
+                <p class="hint card-summary">{model.summary}</p>
+              {/if}
 
               <div class="card-actions">
                 {#if nativeMode}
                   <Button data-variant="solid" onclick={() => startCatalogInstall(model)}>
                     <Icon name="download" size={16} tone="current" motion="download" />
-                    <span>Install locally</span>
+                    <span>{model.endangered ? "Install & rescue" : "Install locally"}</span>
                   </Button>
                 {:else}
                   <Button data-variant="solid">
@@ -801,15 +860,18 @@
                       <dd class="mono">{model.infohashV2 ?? "v1 compat swarm"}</dd>
                       <dt>Swarm Profile</dt>
                       <dd class="mono">
-                        {model.repoId
-                          ? "PirateFace-compat · BEP-52 hybrid v2+v1"
-                          : "UncentralFast · BEP-52 hybrid v2+v1"}
+                        {model.source === "openface"
+                          ? `OpenFace Witness (${model.verifiedWitnesses ?? 1} pinned Ed25519) · BEP-52 hybrid v2+v1`
+                          : model.repoId
+                            ? "PirateFace-compat · BEP-52 hybrid v2+v1"
+                            : "UncentralFast · BEP-52 hybrid v2+v1"}
                       </dd>
                       <dt>BEP-19 Web Seed</dt>
                       <dd class="mono">{model.webSeedUrl ?? "Swarm peers only"}</dd>
                       <dt>Native Cache CLI</dt>
                       <dd class="mono">
                         uncentral-ctl download {model.repoId ?? model.name}
+                        {model.isDataset ? " --dataset" : ""}
                         {model.revision ? ` --rev ${model.revision}` : ""}
                       </dd>
                     </dl>
@@ -1340,12 +1402,25 @@
     gap: 0.5rem;
   }
 
+  .model-card[data-endangered] {
+    border-color: color-mix(in srgb, var(--accent-amber) 45%, var(--grey-5));
+  }
+
   .card-meta {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    gap: 0.5rem;
+    gap: 0.45rem;
     font-size: 0.82rem;
     color: var(--grey-9);
+  }
+
+  .card-summary {
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
   }
 
   .card-actions {
