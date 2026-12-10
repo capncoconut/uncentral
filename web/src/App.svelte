@@ -166,6 +166,8 @@
   let relays = $state<string[]>([...DEFAULT_RELAYS]);
   let customRelayInput = $state("");
   let relayState = $state<Record<string, "connecting" | "connected" | "closed">>({});
+  let relayMenuRequested = $state(false);
+  let windowInactive = $state(false);
 
   let sharingEnabled = $state(true);
   let seedingStrength = $state<string | null>("balanced");
@@ -381,6 +383,36 @@
     document.documentElement.setAttribute("data-color-scheme", colorScheme);
   });
 
+  $effect(() => {
+    if (windowInactive) {
+      document.documentElement.setAttribute("data-window-inactive", "1");
+    } else {
+      document.documentElement.removeAttribute("data-window-inactive");
+    }
+  });
+
+  // Lazily open Nostr relay WebSockets only when Catalog/Relays is active AND Stealth mode is off.
+  // Entering Stealth mode tears down all clearnet WebSockets immediately to prevent IP leaks.
+  $effect(() => {
+    const shouldConnect =
+      connectRelays && !stealthMode && (activeTab === "catalog" || relayMenuRequested);
+    const currentRelays = relays;
+    if (!shouldConnect) {
+      relayState = {};
+      return;
+    }
+    const stop = subscribeCatalog(
+      currentRelays,
+      recordDiscoveredModel,
+      (relay, st) => {
+        relayState = { ...relayState, [relay]: st };
+      }
+    );
+    return () => {
+      stop();
+    };
+  });
+
   function recordDiscoveredModel(m: CatalogModel) {
     if (!discoveredModels.some((existing) => existing.magnetUri === m.magnetUri)) {
       discoveredModels = [m, ...discoveredModels];
@@ -390,6 +422,19 @@
   onMount(() => {
     activeTab = initialTab;
     onboardingOpen = showOnboarding;
+
+    const syncWindowActivity = () => {
+      windowInactive = document.hidden || !document.hasFocus();
+    };
+    const handleBlur = () => {
+      windowInactive = true;
+    };
+    const handleFocus = () => {
+      windowInactive = document.hidden;
+    };
+    document.addEventListener("visibilitychange", syncWindowActivity);
+    window.addEventListener("blur", handleBlur);
+    window.addEventListener("focus", handleFocus);
 
     let stopNative: (() => void) | undefined;
     if (nativeMode) {
@@ -403,30 +448,21 @@
       postNativeAction({ type: "ready" });
     }
 
-    let stopRelays: (() => void) | undefined;
-    if (connectRelays) {
-      stopRelays = subscribeCatalog(
-        relays,
-        recordDiscoveredModel,
-        (relay, st) => {
-          relayState = { ...relayState, [relay]: st };
-        }
-      );
-    }
-
     let timer: ReturnType<typeof setInterval> | undefined;
     if (simulateTransfers) {
       let tick = 0;
       timer = setInterval(() => {
-        if (!sharingEnabled || panicTriggered) return;
+        if (!sharingEnabled || panicTriggered || windowInactive) return;
         tick += 1;
         transferOverrides = tickDemoTransfers(transfers, tick, seedingStrength, stealthMode);
       }, 1200);
     }
 
     return () => {
+      document.removeEventListener("visibilitychange", syncWindowActivity);
+      window.removeEventListener("blur", handleBlur);
+      window.removeEventListener("focus", handleFocus);
       stopNative?.();
-      stopRelays?.();
       if (timer) clearInterval(timer);
     };
   });
@@ -435,18 +471,9 @@
     event.preventDefault();
     const cleaned = customRelayInput.trim();
     if (!cleaned.startsWith("wss://") && !cleaned.startsWith("ws://")) return;
+    relayMenuRequested = true;
     if (!relays.includes(cleaned)) {
       relays = [...relays, cleaned];
-      relayState = { ...relayState, [cleaned]: "connecting" };
-      if (connectRelays) {
-        subscribeCatalog(
-          [cleaned],
-          recordDiscoveredModel,
-          (relay, st) => {
-            relayState = { ...relayState, [relay]: st };
-          }
-        );
-      }
     }
     customRelayInput = "";
   }
@@ -504,22 +531,27 @@
       <Button onclick={() => (onboardingOpen = true)}>Setup</Button>
 
       <Popover>
-        <PopoverTrigger>
+        <PopoverTrigger onclick={() => (relayMenuRequested = true)}>
           <Icon name="relay" size={16} motion="relay" active={anyRelayActive} />
           <span>Relays ({connectedRelayCount}/{relays.length})</span>
         </PopoverTrigger>
         <PopoverContent align="end" sideOffset={8}>
           <PopoverTitle>Decentralized Nostr Relays</PopoverTitle>
           <PopoverDescription>
-            Signed NIP-94 (kind 1063) model listings stream directly from these relays with no
-            central server.
+            {#if stealthMode}
+              Direct browser WebSocket relays are paused while Stealth mode is enabled to prevent
+              clearnet IP leaks.
+            {:else}
+              Signed NIP-94 (kind 1063) model listings stream directly from these relays with no
+              central server.
+            {/if}
           </PopoverDescription>
           <ul class="relay-list">
             {#each relays as relay (relay)}
               <li class="relay-row">
                 <span class="mono">{relay.replace("wss://", "")}</span>
                 <span class="relay-state" data-state={relayState[relay] ?? "closed"}>
-                  {relayState[relay] ?? "idle"}
+                  {stealthMode ? "stealth" : (relayState[relay] ?? "idle")}
                 </span>
               </li>
             {/each}

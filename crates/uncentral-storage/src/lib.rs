@@ -87,6 +87,11 @@ impl EncryptedStore {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        // Cap SQLite page cache (~2 MiB), disable mmap ballooning, and cap WAL file growth (4 MiB)
+        conn.pragma_update(None, "cache_size", -2000)?;
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
+        conn.pragma_update(None, "mmap_size", 0)?;
+        conn.pragma_update(None, "journal_size_limit", 4_194_304)?;
         let store = Self {
             conn,
             dek,

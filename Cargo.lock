@@ -5176,7 +5176,6 @@ dependencies = [
  "rand 0.8.8",
  "serde",
  "sha2",
- "subtle",
  "thiserror 2.0.21",
  "zeroize",
 ]
@@ -5276,6 +5275,7 @@ dependencies = [
  "uncentral-core",
  "uncentral-crypto",
  "uncentral-hasher",
+ "zeroize",
 ]
 
 [[package]]
@@ -5317,6 +5317,7 @@ dependencies = [
  "hex",
  "rand 0.8.8",
  "reqwest",
+ "sha2",
  "tempfile",
  "tokio",
  "tracing",
@@ -5370,6 +5371,7 @@ dependencies = [
  "tracing-subscriber",
  "tray-icon",
  "uncentral-adaptive",
+ "uncentral-cli",
  "uncentral-core",
  "uncentral-crypto",
  "uncentral-discovery",
@@ -5391,6 +5393,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "thiserror 2.0.21",
  "uncentral-crypto",
 ]

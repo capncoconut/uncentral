@@ -93,7 +93,6 @@ hkdf = "0.12"
 zeroize = { version = "1.8", features = ["derive"] }
 rand = "0.8"
 hex = "0.4"
-subtle = "2.6"
 
 # Storage, FS, OS & UI
 rusqlite = { version = "0.32", features = ["bundled"] }
@@ -132,8 +131,37 @@ opt-level = 3
 opt-level = 3
 
 [profile.release]
-opt-level = 3
-lto = "thin"
+opt-level = "s"
+lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = "symbols"
+
+# Keep cryptographic and hashing kernels at maximum speed (-O3) while optimizing
+# the rest of the application for compact binary size (-Os + fat LTO).
+[profile.release.package.blake3]
+opt-level = 3
+
+[profile.release.package.sha1]
+opt-level = 3
+
+[profile.release.package.sha2]
+opt-level = 3
+
+[profile.release.package.chacha20poly1305]
+opt-level = 3
+
+[profile.release.package.chacha20]
+opt-level = 3
+
+[profile.release.package.poly1305]
+opt-level = 3
+
+[profile.release.package.ed25519-dalek]
+opt-level = 3
+
+[profile.release.package.curve25519-dalek]
+opt-level = 3
+
+[profile.release.package.k256]
+opt-level = 3

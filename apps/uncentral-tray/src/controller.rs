@@ -55,7 +55,7 @@ pub enum UiAction {
 }
 
 /// Immutable snapshot read by the native tray thread & embedded WebView to refresh UI state.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrayViewModel {
     pub visual_state: TrayVisualState,
     pub headline: String,
@@ -375,9 +375,10 @@ pub async fn run_control_plane(
         index_tx.clone(),
     );
 
-    let mut adaptive_tick = tokio::time::interval(Duration::from_secs(5));
+    let mut adaptive_tick = tokio::time::interval(Duration::from_secs(20));
     let mut proof_tick = tokio::time::interval(Duration::from_secs(3600));
     let mut last_uploaded_snapshot: u64 = 0;
+    let mut last_sent_budget: Option<SeedingBudget> = None;
 
     loop {
         tokio::select! {
@@ -450,7 +451,7 @@ pub async fn run_control_plane(
                         info!(count = models.len(), "completed background model indexing");
                     }
                 }
-                update_view(
+                if update_view(
                     &view_state,
                     &config,
                     &models,
@@ -459,8 +460,9 @@ pub async fn run_control_plane(
                     &last_budget,
                     panic_active,
                     scanning,
-                );
-                notify_ui();
+                ) {
+                    notify_ui();
+                }
             }
             Some(action) = action_rx.recv() => {
                 match action {
@@ -590,9 +592,19 @@ pub async fn run_control_plane(
                 let overrides = store.load_override_events(since).unwrap_or_default();
                 let snap = collect_system_snapshot(&config, panic_active, 0, 0).await;
                 last_budget = evaluate_budget(&snap, &overrides);
-                apply_budget_to_seeder(&mut seeder, &last_budget).await;
-                update_view(&view_state, &config, &models, &points, &identity, &last_budget, panic_active, scanning);
-                notify_ui();
+                apply_budget_to_seeder(&mut seeder, &last_budget, &mut last_sent_budget).await;
+                if update_view(
+                    &view_state,
+                    &config,
+                    &models,
+                    &points,
+                    &identity,
+                    &last_budget,
+                    panic_active,
+                    scanning,
+                ) {
+                    notify_ui();
+                }
             }
             Some(()) = fs_rx.recv() => {
                 // Coalesce bursty FS events briefly
@@ -607,32 +619,53 @@ pub async fn run_control_plane(
                     config.clone(),
                     index_tx.clone(),
                 );
-                update_view(&view_state, &config, &models, &points, &identity, &last_budget, panic_active, scanning);
-                notify_ui();
+                if update_view(
+                    &view_state,
+                    &config,
+                    &models,
+                    &points,
+                    &identity,
+                    &last_budget,
+                    panic_active,
+                    scanning,
+                ) {
+                    notify_ui();
+                }
             }
             _ = adaptive_tick.tick() => {
                 let since = Local::now().timestamp() - 45 * 86_400;
                 let overrides = store.load_override_events(since).unwrap_or_default();
                 let snap = collect_system_snapshot(&config, panic_active, 0, 0).await;
                 last_budget = evaluate_budget(&snap, &overrides);
-                apply_budget_to_seeder(&mut seeder, &last_budget).await;
+                apply_budget_to_seeder(&mut seeder, &last_budget, &mut last_sent_budget).await;
 
-                if let Some(ref mut s) = seeder {
-                    if let Ok(SeederEvent::MetricsSnapshot { total_uploaded_bytes, .. }) =
+                let has_active_seeds = models.iter().any(|m| m.seeding_enabled);
+                if !last_budget.is_paused() && has_active_seeds
+                    && let Some(ref mut s) = seeder
+                    && let Ok(SeederEvent::MetricsSnapshot { total_uploaded_bytes, .. }) =
                         s.send_command(&SeederCommand::QueryMetrics).await
-                    {
-                        let delta = total_uploaded_bytes.saturating_sub(last_uploaded_snapshot);
-                        last_uploaded_snapshot = total_uploaded_bytes;
-                        if delta > 0 {
-                            points.month_bytes_uploaded = points.month_bytes_uploaded.saturating_add(delta);
-                            points.total_bytes_uploaded = points.total_bytes_uploaded.saturating_add(delta);
-                            let _ = store.put_encrypted_json("local_points_state", &points);
-                        }
+                {
+                    let delta = total_uploaded_bytes.saturating_sub(last_uploaded_snapshot);
+                    last_uploaded_snapshot = total_uploaded_bytes;
+                    if delta > 0 {
+                        points.month_bytes_uploaded = points.month_bytes_uploaded.saturating_add(delta);
+                        points.total_bytes_uploaded = points.total_bytes_uploaded.saturating_add(delta);
+                        let _ = store.put_encrypted_json("local_points_state", &points);
                     }
                 }
 
-                update_view(&view_state, &config, &models, &points, &identity, &last_budget, panic_active, scanning);
-                notify_ui();
+                if update_view(
+                    &view_state,
+                    &config,
+                    &models,
+                    &points,
+                    &identity,
+                    &last_budget,
+                    panic_active,
+                    scanning,
+                ) {
+                    notify_ui();
+                }
             }
             _ = proof_tick.tick() => {
                 if !panic_active && !last_budget.is_paused() {
@@ -803,16 +836,28 @@ fn spawn_background_scan(
     });
 }
 
-async fn apply_budget_to_seeder(seeder: &mut Option<ManagedSeeder>, budget: &SeedingBudget) {
-    if let Some(s) = seeder.as_mut() {
-        let _ = s
-            .send_command(&SeederCommand::ApplyBudget {
-                paused: budget.is_paused(),
-                max_upload_bps: budget.max_upload_bps,
-                max_connections: budget.max_connections,
-                super_seed_rare: budget.enable_super_seeding_rare,
-            })
-            .await;
+async fn apply_budget_to_seeder(
+    seeder: &mut Option<ManagedSeeder>,
+    budget: &SeedingBudget,
+    last_sent: &mut Option<SeedingBudget>,
+) {
+    let Some(s) = seeder.as_mut() else {
+        *last_sent = None;
+        return;
+    };
+    if last_sent.as_ref() == Some(budget) {
+        return;
+    }
+    if s.send_command(&SeederCommand::ApplyBudget {
+        paused: budget.is_paused(),
+        max_upload_bps: budget.max_upload_bps,
+        max_connections: budget.max_connections,
+        super_seed_rare: budget.enable_super_seeding_rare,
+    })
+    .await
+    .is_ok()
+    {
+        *last_sent = Some(budget.clone());
     }
 }
 
@@ -838,7 +883,7 @@ fn update_view(
     budget: &SeedingBudget,
     panic_active: bool,
     scanning: bool,
-) {
+) -> bool {
     let active_count = models.iter().filter(|m| m.seeding_enabled).count();
     let visual_state = if panic_active {
         TrayVisualState::Alert
@@ -878,10 +923,7 @@ fn update_view(
         points.badges.len()
     );
 
-    let mut vm = view_state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    *vm = TrayViewModel {
+    let next = TrayViewModel {
         visual_state,
         headline,
         adaptive_reason: budget.user_facing_reason.clone(),
@@ -895,4 +937,13 @@ fn update_view(
         models: models.to_vec(),
         panic_active,
     };
+
+    let mut vm = view_state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if *vm == next {
+        return false;
+    }
+    *vm = next;
+    true
 }

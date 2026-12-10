@@ -8,11 +8,16 @@
 //! - Process sandboxing helper for `uncentral-seeder`
 //! - Non-intrusive macOS permission guidance & Login Item auto-start
 
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 #[cfg(any(target_os = "macos", all(not(debug_assertions), target_os = "windows")))]
 use std::process::Command;
+#[cfg(target_os = "macos")]
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
+#[cfg(target_os = "macos")]
+use std::time::Instant;
 
 use chrono::{Datelike, Local, Timelike};
 use thiserror::Error;
@@ -21,6 +26,7 @@ use uncentral_adaptive::{PowerSource, SystemSnapshot, ThermalPressure};
 use uncentral_core::{AppConfig, BUNDLE_ID, NetworkMode};
 use uncentral_crypto::MasterKey;
 use uncentral_hasher::HashConcurrency;
+use zeroize::Zeroize;
 
 /// Platform service errors.
 #[derive(Debug, Error)]
@@ -123,20 +129,25 @@ impl KeyVault for OsKeyVault {
             .map_err(|e| PlatformError::KeyVault(e.to_string()))?;
 
         match entry.get_password() {
-            Ok(hex_str) => {
-                let bytes = hex::decode(hex_str.trim())
-                    .map_err(|e| PlatformError::KeyVault(e.to_string()))?;
+            Ok(mut hex_str) => {
+                let decoded = hex::decode(hex_str.trim());
+                hex_str.zeroize();
+                let mut bytes = decoded.map_err(|e| PlatformError::KeyVault(e.to_string()))?;
                 let arr: [u8; 32] = bytes
+                    .as_slice()
                     .try_into()
                     .map_err(|_| PlatformError::KeyVault(String::from("corrupt key length")))?;
+                bytes.zeroize();
                 Ok(MasterKey::from_bytes(arr))
             }
             Err(keyring::Error::NoEntry) => {
                 let key = MasterKey::generate();
-                let encoded = hex::encode(key.as_bytes());
-                entry
+                let mut encoded = hex::encode(key.as_bytes());
+                let res = entry
                     .set_password(&encoded)
-                    .map_err(|e| PlatformError::KeyVault(e.to_string()))?;
+                    .map_err(|e| PlatformError::KeyVault(e.to_string()));
+                encoded.zeroize();
+                res?;
                 Ok(key)
             }
             Err(err) => Err(PlatformError::KeyVault(err.to_string())),
@@ -171,24 +182,36 @@ impl FileFallbackKeyVault {
 impl KeyVault for FileFallbackKeyVault {
     fn load_or_create_master_key(&self) -> Result<MasterKey, PlatformError> {
         if self.key_path.is_file() {
-            let text = fs::read_to_string(&self.key_path)?;
-            let bytes =
-                hex::decode(text.trim()).map_err(|e| PlatformError::KeyVault(e.to_string()))?;
+            let mut text = fs::read_to_string(&self.key_path)?;
+            let decoded = hex::decode(text.trim());
+            text.zeroize();
+            let mut bytes = decoded.map_err(|e| PlatformError::KeyVault(e.to_string()))?;
             let arr: [u8; 32] = bytes
+                .as_slice()
                 .try_into()
                 .map_err(|_| PlatformError::KeyVault(String::from("corrupt key file")))?;
+            bytes.zeroize();
             return Ok(MasterKey::from_bytes(arr));
         }
         if let Some(parent) = self.key_path.parent() {
             fs::create_dir_all(parent)?;
         }
         let key = MasterKey::generate();
-        fs::write(&self.key_path, hex::encode(key.as_bytes()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&self.key_path, fs::Permissions::from_mode(0o600));
-        }
+        let mut encoded = hex::encode(key.as_bytes());
+        let write_res: std::io::Result<()> = (|| {
+            let mut opts = OpenOptions::new();
+            opts.create_new(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&self.key_path)?;
+            file.write_all(encoded.as_bytes())?;
+            file.sync_all()
+        })();
+        encoded.zeroize();
+        write_res?;
         Ok(key)
     }
 
@@ -283,14 +306,12 @@ pub fn verify_self_integrity() -> Result<(), PlatformError> {
     #[cfg(all(not(debug_assertions), target_os = "windows"))]
     {
         let status = Command::new("powershell")
+            .env("UNCENTRAL_SELF_EXE", &exe)
             .args([
                 "-NoProfile",
                 "-NonInteractive",
                 "-Command",
-                &format!(
-                    "$s = Get-AuthenticodeSignature '{}'; if ($s.Status -ne 'Valid') {{ exit 1 }}",
-                    exe.display()
-                ),
+                "$s = Get-AuthenticodeSignature -LiteralPath $env:UNCENTRAL_SELF_EXE; if ($s.Status -ne 'Valid') { exit 1 }",
             ])
             .status()
             .map_err(|e| PlatformError::IntegrityFailed(e.to_string()))?;
@@ -341,10 +362,26 @@ pub async fn collect_system_snapshot(
     non_seeder_nic_bps: u64,
     rtt_delta_ms: u32,
 ) -> SystemSnapshot {
-    let (power_source, battery_percent, low_power_mode) = read_power_state();
-    let thermal_pressure = read_thermal_pressure();
-    let is_metered_network = detect_metered_network();
-    let (idle_duration, screen_locked) = read_idle_and_lock_state();
+    let (
+        (power_source, battery_percent, low_power_mode),
+        thermal_pressure,
+        is_metered_network,
+        (idle_duration, screen_locked),
+    ) = tokio::task::spawn_blocking(|| {
+        (
+            read_power_state(),
+            read_thermal_pressure(),
+            detect_metered_network(),
+            read_idle_and_lock_state(),
+        )
+    })
+    .await
+    .unwrap_or((
+        (PowerSource::AcPower, None, false),
+        ThermalPressure::Nominal,
+        false,
+        (Duration::from_secs(0), false),
+    ));
     let stealth_tunnel_ready = check_stealth_tunnel_ready(&config.network_mode).await;
 
     let now = Local::now();
@@ -460,17 +497,28 @@ fn read_thermal_pressure() -> ThermalPressure {
 fn detect_metered_network() -> bool {
     #[cfg(target_os = "macos")]
     {
+        static CACHE: OnceLock<Mutex<Option<(Instant, bool)>>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(None));
+        if let Ok(guard) = cache.lock()
+            && let Some((ts, cached)) = *guard
+            && ts.elapsed() < Duration::from_secs(60)
+        {
+            return cached;
+        }
         // Detect iPhone Personal Hotspot / cellular tethering via active default interface heuristic
-        if let Ok(output) = Command::new("/sbin/route")
+        let metered = Command::new("/sbin/route")
             .args(["-n", "get", "default"])
             .output()
-        {
-            let text = String::from_utf8_lossy(&output.stdout);
-            if text.contains("interface: pdp_ip") || text.contains("interface: ipsec") {
-                return true;
-            }
+            .is_ok_and(|output| {
+                let text = String::from_utf8_lossy(&output.stdout);
+                text.contains("interface: pdp_ip") || text.contains("interface: ipsec")
+            });
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some((Instant::now(), metered));
         }
+        metered
     }
+    #[cfg(not(target_os = "macos"))]
     false
 }
 
@@ -550,6 +598,7 @@ pub fn set_launch_at_login(enabled: bool, exe_path: &Path) -> Result<(), Platfor
             return Ok(());
         }
         fs::create_dir_all(&agent_dir)?;
+        let escaped_exe = xml_escape(&exe_path.to_string_lossy());
         let plist = format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -559,7 +608,8 @@ pub fn set_launch_at_login(enabled: bool, exe_path: &Path) -> Result<(), Platfor
     <string>{BUNDLE_ID}</string>
     <key>ProgramArguments</key>
     <array>
-        <string>{}</string>
+        <string>{escaped_exe}</string>
+        <string>--background</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
@@ -567,8 +617,7 @@ pub fn set_launch_at_login(enabled: bool, exe_path: &Path) -> Result<(), Platfor
     <false/>
 </dict>
 </plist>
-"#,
-            exe_path.display()
+"#
         );
         fs::write(plist_path, plist)?;
         Ok(())
@@ -599,6 +648,22 @@ pub fn set_launch_at_login(enabled: bool, exe_path: &Path) -> Result<(), Platfor
         let _ = (enabled, exe_path);
         Ok(())
     }
+}
+
+#[cfg(target_os = "macos")]
+fn xml_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 #[cfg(test)]

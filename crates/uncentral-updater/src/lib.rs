@@ -1,13 +1,14 @@
 //! Ed25519 2-of-3 threshold-signed release update verifier with anti-rollback protection.
 
 use std::collections::BTreeSet;
-use std::fs;
+use std::fs::File;
+use std::io::{BufReader, Read};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use uncentral_crypto::verify_domain_signature;
+use uncentral_crypto::{ct_eq_32, verify_domain_signature};
 
 /// Domain separation prefix for signed release manifests.
 pub const DOMAIN_RELEASE_MANIFEST: &[u8] = b"uncentral:release-manifest:v1";
@@ -26,6 +27,8 @@ pub enum UpdateError {
     MissingPlatformArtifact(String),
     #[error("artifact sha-256 mismatch: expected {expected}, actual {actual}")]
     ArtifactDigestMismatch { expected: String, actual: String },
+    #[error("artifact size mismatch: expected {expected} bytes, actual {actual} bytes")]
+    ArtifactSizeMismatch { expected: u64, actual: u64 },
     #[error("manifest parse error: {0}")]
     ParseError(String),
     #[error("io error: {0}")]
@@ -133,7 +136,8 @@ impl UpdateVerifier {
         Ok(manifest)
     }
 
-    /// Verifies a downloaded artifact file against the signed manifest's SHA-256 digest.
+    /// Verifies a downloaded artifact file against the signed manifest's exact size and
+    /// SHA-256 digest using bounded-memory streaming I/O and constant-time comparison.
     pub fn verify_artifact_file(
         manifest: &ReleaseManifest,
         platform: &str,
@@ -146,12 +150,47 @@ impl UpdateVerifier {
             .cloned()
             .ok_or_else(|| UpdateError::MissingPlatformArtifact(platform.to_owned()))?;
 
-        let data = fs::read(artifact_path).map_err(|e| UpdateError::Io(e.to_string()))?;
-        let digest = hex::encode(Sha256::digest(&data));
-        if !digest.eq_ignore_ascii_case(&artifact.sha256_hex) {
+        let expected_bytes = hex::decode(artifact.sha256_hex.trim()).map_err(|_| {
+            UpdateError::ParseError(String::from("invalid artifact sha256_hex in manifest"))
+        })?;
+        let expected_digest: [u8; 32] = expected_bytes.try_into().map_err(|_| {
+            UpdateError::ParseError(String::from("artifact sha256_hex must be 32 bytes"))
+        })?;
+
+        let file = File::open(artifact_path).map_err(|e| UpdateError::Io(e.to_string()))?;
+        let mut reader = BufReader::with_capacity(64 * 1024, file);
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut actual_size: u64 = 0;
+        loop {
+            let n = reader
+                .read(&mut buf)
+                .map_err(|e| UpdateError::Io(e.to_string()))?;
+            if n == 0 {
+                break;
+            }
+            actual_size = actual_size.saturating_add(n as u64);
+            if artifact.size_bytes > 0 && actual_size > artifact.size_bytes {
+                return Err(UpdateError::ArtifactSizeMismatch {
+                    expected: artifact.size_bytes,
+                    actual: actual_size,
+                });
+            }
+            hasher.update(&buf[..n]);
+        }
+
+        if artifact.size_bytes > 0 && actual_size != artifact.size_bytes {
+            return Err(UpdateError::ArtifactSizeMismatch {
+                expected: artifact.size_bytes,
+                actual: actual_size,
+            });
+        }
+
+        let actual_digest: [u8; 32] = hasher.finalize().into();
+        if !ct_eq_32(&actual_digest, &expected_digest) {
             return Err(UpdateError::ArtifactDigestMismatch {
                 expected: artifact.sha256_hex,
-                actual: digest,
+                actual: hex::encode(actual_digest),
             });
         }
         Ok(artifact)
@@ -247,5 +286,45 @@ mod tests {
                 current_build: 10
             })
         );
+    }
+
+    #[test]
+    fn streaming_artifact_verification_enforces_size_and_ct_sha256() {
+        let tmp = tempfile::tempdir().unwrap();
+        let artifact_path = tmp.path().join("uncentral.dmg");
+        let payload = b"uncentral-signed-release-payload-bytes";
+        std::fs::write(&artifact_path, payload).unwrap();
+        let good_sha = hex::encode(Sha256::digest(payload));
+
+        let manifest = ReleaseManifest {
+            version: String::from("0.2.0"),
+            monotonic_build_id: 12,
+            published_at_unix: 1_750_000_000,
+            release_notes: String::from("Hardened release"),
+            artifacts: vec![ReleaseArtifact {
+                platform: String::from("aarch64-apple-darwin"),
+                url: String::from("https://example.invalid/uncentral.dmg"),
+                sha256_hex: good_sha.clone(),
+                size_bytes: payload.len() as u64,
+            }],
+        };
+        assert!(
+            UpdateVerifier::verify_artifact_file(&manifest, "aarch64-apple-darwin", &artifact_path)
+                .is_ok()
+        );
+
+        let mut bad_size = manifest.clone();
+        bad_size.artifacts[0].size_bytes = (payload.len() + 1) as u64;
+        assert!(matches!(
+            UpdateVerifier::verify_artifact_file(&bad_size, "aarch64-apple-darwin", &artifact_path),
+            Err(UpdateError::ArtifactSizeMismatch { .. })
+        ));
+
+        let mut bad_hash = manifest;
+        bad_hash.artifacts[0].sha256_hex = "ff".repeat(32);
+        assert!(matches!(
+            UpdateVerifier::verify_artifact_file(&bad_hash, "aarch64-apple-darwin", &artifact_path),
+            Err(UpdateError::ArtifactDigestMismatch { .. })
+        ));
     }
 }

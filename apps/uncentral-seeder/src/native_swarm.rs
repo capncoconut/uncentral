@@ -10,18 +10,20 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use rand::RngCore;
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
 use uncentral_core::{HybridInfoHash, NetworkMode};
+use uncentral_crypto::ct_eq_32;
 use uncentral_hasher::bencode::BencodeValue;
 use uncentral_ipc::TorrentSwarmMetric;
 use uncentral_torrent_api::{
@@ -31,6 +33,9 @@ use uncentral_torrent_api::{
 const BT_PROTOCOL_HEADER: &[u8] = b"\x13BitTorrent protocol";
 const LSD_MULTICAST_ADDR: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(239, 192, 152, 143), 6771);
 const MAX_BLOCK_REQUEST_BYTES: usize = 64 * 1024;
+const PEER_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const PEER_IDLE_READ_TIMEOUT: Duration = Duration::from_secs(120);
+const PEER_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone)]
 struct MappedSlice {
@@ -108,6 +113,7 @@ struct SharedState {
     network_mode: Mutex<NetworkMode>,
     budget: Mutex<EngineBudget>,
     total_uploaded_bytes: AtomicU64,
+    active_connections: AtomicU64,
     stealth_active: AtomicBool,
     udp_disabled: AtomicBool,
     peer_id: Mutex<[u8; 20]>,
@@ -139,6 +145,7 @@ impl NativeSwarmEngine {
                 super_seed_rare: true,
             }),
             total_uploaded_bytes: AtomicU64::new(0),
+            active_connections: AtomicU64::new(0),
             stealth_active: AtomicBool::new(false),
             udp_disabled: AtomicBool::new(false),
             peer_id: Mutex::new(peer_id),
@@ -146,14 +153,37 @@ impl NativeSwarmEngine {
 
         let (udp_control_tx, udp_control_rx) = watch::channel(true);
 
-        // Spawn TCP BitTorrent Peer Wire server
+        // Spawn TCP BitTorrent Peer Wire server (enforces Stealth drop + max_connections)
         let tcp_state = Arc::clone(&state);
         tokio::spawn(async move {
             loop {
                 match listener.accept().await {
                     Ok((stream, addr)) => {
+                        if tcp_state.stealth_active.load(Ordering::Acquire) {
+                            debug!(peer = %addr, "dropping direct inbound peer connection in Stealth mode");
+                            drop(stream);
+                            continue;
+                        }
+                        let budget = *tcp_state
+                            .budget
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let max_conn = u64::from(budget.max_connections.max(1));
+                        if budget.paused
+                            || tcp_state.active_connections.load(Ordering::Relaxed) >= max_conn
+                        {
+                            drop(stream);
+                            continue;
+                        }
+                        let prev = tcp_state.active_connections.fetch_add(1, Ordering::AcqRel);
+                        if prev >= max_conn {
+                            tcp_state.active_connections.fetch_sub(1, Ordering::AcqRel);
+                            drop(stream);
+                            continue;
+                        }
                         let st = Arc::clone(&tcp_state);
                         tokio::spawn(async move {
+                            let _conn_guard = TotalConnGuard(Arc::clone(&st));
                             if let Err(err) = handle_peer_connection(stream, addr, st).await {
                                 debug!(peer = %addr, error = %err, "peer wire session ended");
                             }
@@ -204,6 +234,7 @@ impl NativeSwarmEngine {
                 "no BEP-19 web-seed URL available and 0 active peers",
             ))
         })?;
+        validate_web_seed_base_url(base_url)?;
 
         let mode = self
             .state
@@ -241,12 +272,10 @@ impl NativeSwarmEngine {
         let mut downloaded_total: u64 = 0;
         let mut written_paths = Vec::with_capacity(spec.file_specs.len());
 
-        for (rel_path, _expected_sz, _sha) in &spec.file_specs {
-            let url = format!(
-                "{}/{}",
-                base_url.trim_end_matches('/'),
-                rel_path.trim_start_matches('/')
-            );
+        for (rel_path, expected_sz, expected_sha) in &spec.file_specs {
+            let clean_rel = validate_download_rel_path(rel_path)?;
+            let url_rel = clean_rel.to_string_lossy().replace('\\', "/");
+            let url = format!("{}/{}", base_url.trim_end_matches('/'), url_rel);
             let resp = client
                 .get(&url)
                 .send()
@@ -255,19 +284,65 @@ impl NativeSwarmEngine {
                 .error_for_status()
                 .map_err(|e| TorrentEngineError::DownloadFailed(e.to_string()))?;
 
-            let out_path = spec.staging_dir.join(rel_path);
+            let out_path = spec.staging_dir.join(&clean_rel);
             if let Some(parent) = out_path.parent() {
                 tokio::fs::create_dir_all(parent).await?;
             }
             let mut file = tokio::fs::File::create(&out_path).await?;
+            let mut hasher = Sha256::new();
+            let mut file_bytes: u64 = 0;
             let mut stream = resp.bytes_stream();
             while let Some(chunk) = stream.next().await {
-                let bytes = chunk.map_err(|e| TorrentEngineError::DownloadFailed(e.to_string()))?;
+                let bytes = match chunk {
+                    Ok(b) => b,
+                    Err(e) => {
+                        drop(file);
+                        let _ = tokio::fs::remove_file(&out_path).await;
+                        return Err(TorrentEngineError::DownloadFailed(e.to_string()));
+                    }
+                };
+                file_bytes = file_bytes.saturating_add(bytes.len() as u64);
+                if *expected_sz > 0 && file_bytes > *expected_sz {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(&out_path).await;
+                    return Err(TorrentEngineError::DownloadFailed(format!(
+                        "downloaded file {url_rel} exceeded expected size ({file_bytes} > {expected_sz})"
+                    )));
+                }
+                hasher.update(&bytes);
                 file.write_all(&bytes).await?;
                 downloaded_total = downloaded_total.saturating_add(bytes.len() as u64);
                 on_progress(downloaded_total, total_expected.max(downloaded_total));
             }
             file.flush().await?;
+            drop(file);
+
+            if *expected_sz > 0 && file_bytes != *expected_sz {
+                let _ = tokio::fs::remove_file(&out_path).await;
+                return Err(TorrentEngineError::DownloadFailed(format!(
+                    "downloaded file {url_rel} size mismatch ({file_bytes} != {expected_sz})"
+                )));
+            }
+
+            if let Some(expected_hex) = expected_sha {
+                let decoded = hex::decode(expected_hex.trim()).map_err(|_| {
+                    TorrentEngineError::DownloadFailed(format!(
+                        "invalid expected sha-256 hex for {url_rel}"
+                    ))
+                })?;
+                let expected_arr: [u8; 32] = decoded.try_into().map_err(|_| {
+                    TorrentEngineError::DownloadFailed(format!(
+                        "invalid expected sha-256 length for {url_rel}"
+                    ))
+                })?;
+                let actual_arr: [u8; 32] = hasher.finalize().into();
+                if !ct_eq_32(&actual_arr, &expected_arr) {
+                    let _ = tokio::fs::remove_file(&out_path).await;
+                    return Err(TorrentEngineError::DownloadFailed(format!(
+                        "sha-256 digest mismatch for {url_rel}"
+                    )));
+                }
+            }
             written_paths.push(out_path);
         }
 
@@ -415,9 +490,13 @@ async fn handle_peer_connection(
     _addr: SocketAddr,
     state: Arc<SharedState>,
 ) -> std::io::Result<()> {
-    // 1. Read 68-byte BitTorrent handshake
+    // 1. Read 68-byte BitTorrent handshake with bounded timeout (blocks Slowloris)
     let mut hs = [0u8; 68];
-    stream.read_exact(&mut hs).await?;
+    tokio::time::timeout(PEER_HANDSHAKE_TIMEOUT, stream.read_exact(&mut hs))
+        .await
+        .map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "peer handshake timeout")
+        })??;
     if &hs[..20] != BT_PROTOCOL_HEADER {
         return Ok(());
     }
@@ -435,7 +514,10 @@ async fn handle_peer_connection(
         return Ok(());
     };
 
-    // Respect pause / connection limits
+    // Respect Stealth mode, pause, and connection limits
+    if state.stealth_active.load(Ordering::Acquire) {
+        return Ok(());
+    }
     let budget = *state.budget.lock().expect("budget lock poisoned");
     if budget.paused {
         return Ok(());
@@ -451,7 +533,11 @@ async fn handle_peer_connection(
     reply_hs[28..48].copy_from_slice(&wire_ih);
     let my_peer_id = *state.peer_id.lock().expect("peer_id lock poisoned");
     reply_hs[48..68].copy_from_slice(&my_peer_id);
-    stream.write_all(&reply_hs).await?;
+    tokio::time::timeout(PEER_WRITE_TIMEOUT, stream.write_all(&reply_hs))
+        .await
+        .map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "handshake write timeout")
+        })??;
 
     // 3. Advertise pieces: BEP-16 super-seeding reveals one rare piece at a time; otherwise full bitfield
     let piece_count = seed.piece_count();
@@ -461,7 +547,11 @@ async fn handle_peer_connection(
         have[..4].copy_from_slice(&5u32.to_be_bytes());
         have[4] = 4; // Have
         have[5..9].copy_from_slice(&chosen.to_be_bytes());
-        stream.write_all(&have).await?;
+        tokio::time::timeout(PEER_WRITE_TIMEOUT, stream.write_all(&have))
+            .await
+            .map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "have write timeout")
+            })??;
     } else if piece_count > 0 {
         let byte_len = piece_count.div_ceil(8) as usize;
         let mut bitfield = vec![0xFFu8; byte_len];
@@ -471,19 +561,29 @@ async fn handle_peer_connection(
             bitfield[last] = 0xFFu8 << (8 - rem);
         }
         let msg_len = (1 + byte_len) as u32;
-        stream.write_all(&msg_len.to_be_bytes()).await?;
-        stream.write_all(&[5u8]).await?; // Bitfield
-        stream.write_all(&bitfield).await?;
+        tokio::time::timeout(PEER_WRITE_TIMEOUT, async {
+            stream.write_all(&msg_len.to_be_bytes()).await?;
+            stream.write_all(&[5u8]).await?; // Bitfield
+            stream.write_all(&bitfield).await
+        })
+        .await
+        .map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "bitfield write timeout")
+        })??;
     }
 
-    // 4. Serve peer wire messages with adaptive upload rate limiting
+    // 4. Serve peer wire messages with adaptive upload rate limiting and bounded timeouts
     let mut window_start = Instant::now();
     let mut window_bytes = 0u64;
 
     loop {
-        let mut len_buf = [0u8; 4];
-        if stream.read_exact(&mut len_buf).await.is_err() {
+        if state.stealth_active.load(Ordering::Acquire) {
             break;
+        }
+        let mut len_buf = [0u8; 4];
+        match tokio::time::timeout(PEER_IDLE_READ_TIMEOUT, stream.read_exact(&mut len_buf)).await {
+            Ok(Ok(_)) => {}
+            _ => break,
         }
         let msg_len = u32::from_be_bytes(len_buf) as usize;
         if msg_len == 0 {
@@ -493,16 +593,27 @@ async fn handle_peer_connection(
             break;
         }
         let mut payload = vec![0u8; msg_len];
-        stream.read_exact(&mut payload).await?;
+        tokio::time::timeout(PEER_IDLE_READ_TIMEOUT, stream.read_exact(&mut payload))
+            .await
+            .map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "peer frame read timeout")
+            })??;
 
         match payload.as_slice() {
             // Interested -> Unchoke
             [2, ..] => {
                 let unchoke = [0u8, 0, 0, 1, 1];
-                stream.write_all(&unchoke).await?;
+                tokio::time::timeout(PEER_WRITE_TIMEOUT, stream.write_all(&unchoke))
+                    .await
+                    .map_err(|_| {
+                        std::io::Error::new(std::io::ErrorKind::TimedOut, "unchoke write timeout")
+                    })??;
             }
             // Request(piece_index, begin, length)
             [6, a0, a1, a2, a3, b0, b1, b2, b3, l0, l1, l2, l3] => {
+                if state.stealth_active.load(Ordering::Acquire) {
+                    break;
+                }
                 let cur_budget = *state
                     .budget
                     .lock()
@@ -514,7 +625,15 @@ async fn handle_peer_connection(
                 let begin = u32::from_be_bytes([*b0, *b1, *b2, *b3]);
                 let req_len = u32::from_be_bytes([*l0, *l1, *l2, *l3]) as usize;
 
-                if let Some(block) = seed.read_block(idx, begin, req_len) {
+                let seed_for_io = Arc::clone(&seed);
+                let block_opt = tokio::task::spawn_blocking(move || {
+                    seed_for_io.read_block(idx, begin, req_len)
+                })
+                .await
+                .ok()
+                .flatten();
+
+                if let Some(block) = block_opt {
                     // Token-bucket pacing to honor adaptive max_upload_bps
                     if cur_budget.max_upload_bps > 0 {
                         window_bytes += block.len() as u64;
@@ -533,11 +652,17 @@ async fn handle_peer_connection(
                     }
 
                     let piece_msg_len = (9 + block.len()) as u32;
-                    stream.write_all(&piece_msg_len.to_be_bytes()).await?;
-                    stream.write_all(&[7u8]).await?; // Piece
-                    stream.write_all(&idx.to_be_bytes()).await?;
-                    stream.write_all(&begin.to_be_bytes()).await?;
-                    stream.write_all(&block).await?;
+                    tokio::time::timeout(PEER_WRITE_TIMEOUT, async {
+                        stream.write_all(&piece_msg_len.to_be_bytes()).await?;
+                        stream.write_all(&[7u8]).await?; // Piece
+                        stream.write_all(&idx.to_be_bytes()).await?;
+                        stream.write_all(&begin.to_be_bytes()).await?;
+                        stream.write_all(&block).await
+                    })
+                    .await
+                    .map_err(|_| {
+                        std::io::Error::new(std::io::ErrorKind::TimedOut, "piece write timeout")
+                    })??;
 
                     seed.uploaded_bytes
                         .fetch_add(block.len() as u64, Ordering::Relaxed);
@@ -553,11 +678,66 @@ async fn handle_peer_connection(
     Ok(())
 }
 
+struct TotalConnGuard(Arc<SharedState>);
+impl Drop for TotalConnGuard {
+    fn drop(&mut self) {
+        self.0.active_connections.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 struct PeerCountGuard(Arc<ActiveSeed>);
 impl Drop for PeerCountGuard {
     fn drop(&mut self) {
         self.0.connected_peers.fetch_sub(1, Ordering::Relaxed);
     }
+}
+
+/// Validates a relative path from an untrusted download spec against traversal and escapes.
+fn validate_download_rel_path(rel: &str) -> Result<PathBuf, TorrentEngineError> {
+    if rel.is_empty() || rel.contains('\0') || rel.contains('\\') || rel.contains(':') {
+        return Err(TorrentEngineError::DownloadFailed(format!(
+            "unsafe download relative path rejected: {rel}"
+        )));
+    }
+    let mut clean = PathBuf::new();
+    for comp in Path::new(rel).components() {
+        match comp {
+            Component::Normal(seg) => {
+                if seg.is_empty() {
+                    return Err(TorrentEngineError::DownloadFailed(format!(
+                        "empty path segment rejected: {rel}"
+                    )));
+                }
+                clean.push(seg);
+            }
+            _ => {
+                return Err(TorrentEngineError::DownloadFailed(format!(
+                    "path traversal component rejected: {rel}"
+                )));
+            }
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        return Err(TorrentEngineError::DownloadFailed(format!(
+            "empty download relative path rejected: {rel}"
+        )));
+    }
+    Ok(clean)
+}
+
+/// Restricts BEP-19 web-seed base URLs to HTTPS (or loopback HTTP for local tests).
+fn validate_web_seed_base_url(base_url: &str) -> Result<(), TorrentEngineError> {
+    let trimmed = base_url.trim();
+    if trimmed.starts_with("https://")
+        || trimmed.starts_with("http://127.0.0.1")
+        || trimmed.starts_with("http://localhost")
+        || trimmed.starts_with("http://[::1]")
+    {
+        return Ok(());
+    }
+    Err(TorrentEngineError::DownloadFailed(format!(
+        "rejected non-HTTPS BEP-19 web-seed URL scheme: {trimmed}"
+    )))
 }
 
 /// BEP-14 Local Service Discovery (LSD) multicast loop.
@@ -747,12 +927,42 @@ mod tests {
         assert!(!metrics.stealth_active);
         assert!(!metrics.udp_disabled);
 
-        // Switching to Stealth mode MUST disable UDP immediately
+        // Switching to Stealth mode MUST disable UDP and drop direct clearnet inbound TCP peers
         engine
             .set_network_mode(NetworkMode::Stealth(StealthConfig::default()))
             .unwrap();
         let m2 = engine.metrics();
         assert!(m2.stealth_active);
         assert!(m2.udp_disabled);
+
+        let mut stealth_peer = TcpStream::connect(("127.0.0.1", engine.listen_port()))
+            .await
+            .unwrap();
+        let _ = stealth_peer.write_all(&hs).await;
+        let mut stealth_reply = [0u8; 68];
+        let res = tokio::time::timeout(
+            Duration::from_secs(2),
+            stealth_peer.read_exact(&mut stealth_reply),
+        )
+        .await;
+        assert!(
+            matches!(res, Ok(Err(_))),
+            "stealth mode must close direct inbound clearnet peer connections immediately"
+        );
+    }
+
+    #[test]
+    fn rejects_path_traversal_and_unsafe_web_seed_schemes() {
+        assert!(validate_download_rel_path("../etc/passwd").is_err());
+        assert!(validate_download_rel_path("/etc/passwd").is_err());
+        assert!(validate_download_rel_path("sub/../../escape.bin").is_err());
+        assert!(validate_download_rel_path("win\\path.bin").is_err());
+        assert!(validate_download_rel_path("C:evil.bin").is_err());
+        assert!(validate_download_rel_path("nested/weights.safetensors").is_ok());
+
+        assert!(validate_web_seed_base_url("file:///etc/passwd").is_err());
+        assert!(validate_web_seed_base_url("http://untrusted.example/model").is_err());
+        assert!(validate_web_seed_base_url("https://huggingface.co/org/repo/resolve/main").is_ok());
+        assert!(validate_web_seed_base_url("http://127.0.0.1:9999/test").is_ok());
     }
 }

@@ -159,10 +159,6 @@ impl DesktopWindow {
         self.window.focus_window();
     }
 
-    pub fn hide(&self) {
-        self.window.set_visible(false);
-    }
-
     #[cfg_attr(not(target_os = "linux"), allow(clippy::unused_self))]
     pub fn handle_resize(&self, size: PhysicalSize<u32>) {
         #[cfg(target_os = "linux")]

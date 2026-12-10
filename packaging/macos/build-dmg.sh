@@ -27,7 +27,7 @@ mkdir -p "$OUT_DIR"
 rm -rf "$APP_BUNDLE" "$DMG_STAGING" "$DMG_PATH" "$TAR_PATH"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
 
-for bin in uncentral uncentral-seeder uncentral-ctl; do
+for bin in uncentral uncentral-seeder; do
   if [[ ! -f "${BIN_DIR}/${bin}" ]]; then
     echo "error: missing release binary ${BIN_DIR}/${bin}" >&2
     exit 1
@@ -35,6 +35,8 @@ for bin in uncentral uncentral-seeder uncentral-ctl; do
   cp "${BIN_DIR}/${bin}" "$APP_BUNDLE/Contents/MacOS/${bin}"
   chmod 755 "$APP_BUNDLE/Contents/MacOS/${bin}"
 done
+# Multicall symlink eliminates the duplicate 6 MB uncentral-ctl binary inside the .app bundle
+ln -sf uncentral "$APP_BUNDLE/Contents/MacOS/uncentral-ctl"
 
 # Stamp requested version cleanly into Info.plist via plutil
 cp packaging/macos/Info.plist "$APP_BUNDLE/Contents/Info.plist"
@@ -45,19 +47,21 @@ cp packaging/assets/Uncentral.icns "$APP_BUNDLE/Contents/Resources/Uncentral.icn
 
 if [[ -n "${DEVELOPER_ID_APPLICATION:-}" ]]; then
   IDENTITY="$DEVELOPER_ID_APPLICATION"
-  for bin in uncentral-seeder uncentral-ctl; do
-    codesign --force --options runtime --timestamp \
-      --entitlements packaging/macos/entitlements.plist \
-      --sign "$IDENTITY" "$APP_BUNDLE/Contents/MacOS/${bin}"
-  done
+  codesign --force --options runtime --timestamp \
+    --entitlements packaging/macos/entitlements.plist \
+    --sign "$IDENTITY" "$APP_BUNDLE/Contents/MacOS/uncentral-seeder"
   codesign --force --options runtime --timestamp \
     --entitlements packaging/macos/entitlements.plist \
     --sign "$IDENTITY" "$APP_BUNDLE"
 else
-  for bin in uncentral-seeder uncentral-ctl; do
-    codesign --force --sign - "$APP_BUNDLE/Contents/MacOS/${bin}"
-  done
-  codesign --force --sign - "$APP_BUNDLE"
+  # Enable Hardened Runtime (`--options runtime`) on ad-hoc builds too so local/CI packages
+  # carry CS_RUNTIME exploit mitigations alongside PIE and non-executable stack.
+  codesign --force --options runtime \
+    --entitlements packaging/macos/entitlements.plist \
+    --sign - "$APP_BUNDLE/Contents/MacOS/uncentral-seeder"
+  codesign --force --options runtime \
+    --entitlements packaging/macos/entitlements.plist \
+    --sign - "$APP_BUNDLE"
 fi
 
 codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"

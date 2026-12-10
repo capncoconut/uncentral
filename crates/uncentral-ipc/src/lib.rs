@@ -186,8 +186,14 @@ pub mod unix_transport {
             std::fs::create_dir_all(parent)?;
             std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
         }
-        if path.exists() {
-            let _ = std::fs::remove_file(path);
+        if let Ok(meta) = path.symlink_metadata() {
+            if meta.file_type().is_dir() {
+                return Err(IpcError::Io(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "IPC socket path points to a directory",
+                )));
+            }
+            std::fs::remove_file(path)?;
         }
         let listener = UnixListener::bind(path)?;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;

@@ -1,15 +1,12 @@
-//! Native system tray / menu bar icons rasterized directly from the authoritative
-//! Uncentral SVG icon family (`assets/icons/uncentral-*-24.svg`).
+//! Native system tray / menu bar icons pre-rasterized at compile time from the authoritative
+//! Uncentral SVG icon family (`assets/icons/uncentral-*-24.svg`), tinted and cached in memory
+//! with zero runtime SVG parsing or vector rasterizer overhead.
 
-use resvg::tiny_skia::{Pixmap, Transform};
-use resvg::usvg::{Options, Tree};
+use std::sync::OnceLock;
+
 use tray_icon::Icon;
 
-const SVG_SEED: &str = include_str!("../../../assets/icons/uncentral-seed-24.svg");
-const SVG_IDLE: &str = include_str!("../../../assets/icons/uncentral-idle-24.svg");
-const SVG_PAUSED: &str = include_str!("../../../assets/icons/uncentral-paused-24.svg");
-const SVG_STEALTH: &str = include_str!("../../../assets/icons/uncentral-stealth-24.svg");
-const SVG_PANIC: &str = include_str!("../../../assets/icons/uncentral-panic-24.svg");
+include!(concat!(env!("OUT_DIR"), "/tray_icons.rs"));
 
 /// High-level visual state of the menu bar / system tray icon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,46 +23,48 @@ pub enum TrayVisualState {
     Alert,
 }
 
-/// Rasterizes the canonical Uncentral SVG master for `state` at 32×32 HiDPI RGBA.
+/// Returns a cached native 32×32 HiDPI tray [`Icon`] for `state`.
 pub fn build_tray_icon(state: TrayVisualState) -> Icon {
-    let (rgba, size) = rasterize_tray_rgba(state, 32);
-    Icon::from_rgba(rgba, size, size).expect("rasterized SVG tray icon dimensions are valid")
-}
+    static SEED_ICON: OnceLock<Icon> = OnceLock::new();
+    static IDLE_ICON: OnceLock<Icon> = OnceLock::new();
+    static PAUSED_ICON: OnceLock<Icon> = OnceLock::new();
+    static STEALTH_ICON: OnceLock<Icon> = OnceLock::new();
+    static ALERT_ICON: OnceLock<Icon> = OnceLock::new();
 
-/// Rasterizes a `TrayVisualState` SVG master to unpremultiplied RGBA bytes of `size × size`.
-pub fn rasterize_tray_rgba(state: TrayVisualState, size: u32) -> (Vec<u8>, u32) {
-    let (raw_svg, color_hex) = match state {
-        TrayVisualState::Seeding => (SVG_SEED, "#7fd88f"),
-        TrayVisualState::Idle => (SVG_IDLE, "#aeaeae"),
-        TrayVisualState::Paused => (SVG_PAUSED, "#ffb000"),
-        TrayVisualState::Stealth => (SVG_STEALTH, "#6b8fff"),
-        TrayVisualState::Alert => (SVG_PANIC, "#ff6b6b"),
+    let slot = match state {
+        TrayVisualState::Seeding => &SEED_ICON,
+        TrayVisualState::Idle => &IDLE_ICON,
+        TrayVisualState::Paused => &PAUSED_ICON,
+        TrayVisualState::Stealth => &STEALTH_ICON,
+        TrayVisualState::Alert => &ALERT_ICON,
     };
 
-    let tinted = raw_svg.replace("currentColor", color_hex);
-    let tree = Tree::from_str(&tinted, &Options::default())
-        .expect("embedded Uncentral SVG master must parse cleanly");
+    slot.get_or_init(|| {
+        let (rgba, size) = rasterize_tray_rgba(state);
+        Icon::from_rgba(rgba, size, size).expect("pre-rasterized tray icon dimensions are valid")
+    })
+    .clone()
+}
 
-    let mut pixmap = Pixmap::new(size, size).expect("tray pixmap size must be non-zero");
-    let svg_size = tree.size();
-    let scale_x = (size as f32) / svg_size.width();
-    let scale_y = (size as f32) / svg_size.height();
-    resvg::render(
-        &tree,
-        Transform::from_scale(scale_x, scale_y),
-        &mut pixmap.as_mut(),
-    );
+/// Expands the compile-time pre-rasterized alpha mask for `state` into straight 32×32 RGBA bytes.
+pub fn rasterize_tray_rgba(state: TrayVisualState) -> (Vec<u8>, u32) {
+    let (mask, (r, g, b)) = match state {
+        TrayVisualState::Seeding => (&MASK_SEED, (0x7f, 0xd8, 0x8f)),
+        TrayVisualState::Idle => (&MASK_IDLE, (0xae, 0xae, 0xae)),
+        TrayVisualState::Paused => (&MASK_PAUSED, (0xff, 0xb0, 0x00)),
+        TrayVisualState::Stealth => (&MASK_STEALTH, (0x6b, 0x8f, 0xff)),
+        TrayVisualState::Alert => (&MASK_PANIC, (0xff, 0x6b, 0x6b)),
+    };
 
-    // Convert premultiplied RGBA from tiny_skia into straight RGBA for tray_icon::Icon
-    let mut straight = Vec::with_capacity((size * size * 4) as usize);
-    for px in pixmap.pixels() {
-        let c = px.demultiply();
-        straight.push(c.red());
-        straight.push(c.green());
-        straight.push(c.blue());
-        straight.push(c.alpha());
+    let mut rgba = Vec::with_capacity(mask.len() * 4);
+    for &a in mask {
+        if a == 0 {
+            rgba.extend_from_slice(&[0, 0, 0, 0]);
+        } else {
+            rgba.extend_from_slice(&[r, g, b, a]);
+        }
     }
-    (straight, size)
+    (rgba, TRAY_ICON_SIZE)
 }
 
 #[cfg(test)]
@@ -81,7 +80,7 @@ mod tests {
             TrayVisualState::Stealth,
             TrayVisualState::Alert,
         ] {
-            let (rgba, size) = rasterize_tray_rgba(state, 32);
+            let (rgba, size) = rasterize_tray_rgba(state);
             assert_eq!(rgba.len(), (size * size * 4) as usize);
             let visible_pixels = rgba.chunks_exact(4).filter(|p| p[3] > 0).count();
             assert!(

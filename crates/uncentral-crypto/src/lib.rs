@@ -1,23 +1,25 @@
 //! Cryptographic primitives for Uncentral:
 //! - Anonymous-first Ed25519 local identity keypairs
 //! - HKDF-SHA256 subkey derivation from OS-vaulted Master Wrapping Key
-//! - ChaCha20-Poly1305 AEAD encryption for local state and proofs
+//! - XChaCha20-Poly1305 AEAD encryption for local state and proofs (with legacy ChaCha20-Poly1305 read compat)
 //! - Canonical CBOR Ed25519-signed contribution proofs, retroactive claim bindings,
 //!   optional GitHub link attestations, and peer micro-receipts.
 
 use std::fmt;
 
 use chacha20poly1305::aead::{Aead, KeyInit};
-use chacha20poly1305::{ChaCha20Poly1305, Nonce};
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use chacha20poly1305::{ChaCha20Poly1305, Nonce, XChaCha20Poly1305, XNonce};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use hkdf::Hkdf;
 use rand::RngCore;
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
-use subtle::ConstantTimeEq;
 use thiserror::Error;
 use zeroize::{Zeroize, Zeroizing};
+
+/// 4-byte envelope header identifying 192-bit nonce XChaCha20-Poly1305 ciphertexts.
+const XCHACHA_ENVELOPE_MAGIC: &[u8; 4] = b"UXC1";
 
 /// Domain separation prefix for contribution epoch proofs.
 pub const DOMAIN_CONTRIBUTION_PROOF: &[u8] = b"uncentral:contribution-proof:v1";
@@ -108,17 +110,18 @@ impl fmt::Debug for MasterKey {
     }
 }
 
-/// 256-bit ChaCha20-Poly1305 symmetric key, zeroized on drop.
+/// 256-bit XChaCha20-Poly1305 symmetric key, zeroized on drop.
 #[derive(Clone)]
 pub struct SymmetricKey(Zeroizing<[u8; 32]>);
 
 impl SymmetricKey {
-    /// Encrypts `plaintext` with an associated-data tag `aad` into `[nonce(12) || ciphertext]`.
+    /// Encrypts `plaintext` with an associated-data tag `aad` using 192-bit random nonces
+    /// (`XChaCha20-Poly1305`) into `[b"UXC1"(4) || nonce(24) || ciphertext]`.
     pub fn seal(&self, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
-        let cipher = ChaCha20Poly1305::new(self.0.as_ref().into());
-        let mut nonce_bytes = [0u8; 12];
+        let cipher = XChaCha20Poly1305::new(self.0.as_ref().into());
+        let mut nonce_bytes = [0u8; 24];
         OsRng.fill_bytes(&mut nonce_bytes);
-        let nonce = Nonce::from_slice(&nonce_bytes);
+        let nonce = XNonce::from_slice(&nonce_bytes);
 
         let payload = chacha20poly1305::aead::Payload {
             msg: plaintext,
@@ -128,14 +131,28 @@ impl SymmetricKey {
             .encrypt(nonce, payload)
             .map_err(|_| CryptoError::EncryptionFailed)?;
 
-        let mut out = Vec::with_capacity(12 + ciphertext.len());
+        let mut out =
+            Vec::with_capacity(XCHACHA_ENVELOPE_MAGIC.len() + nonce_bytes.len() + ciphertext.len());
+        out.extend_from_slice(XCHACHA_ENVELOPE_MAGIC);
         out.extend_from_slice(&nonce_bytes);
         out.extend_from_slice(&ciphertext);
         Ok(out)
     }
 
-    /// Decrypts and authenticates an envelope created by [`Self::seal`].
+    /// Decrypts and authenticates an envelope created by [`Self::seal`] (supports both
+    /// `UXC1` XChaCha20-Poly1305 and legacy 12-byte nonce ChaCha20-Poly1305 envelopes).
     pub fn open(&self, aad: &[u8], envelope: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        if envelope.len() >= 4 + 24 + 16 && &envelope[..4] == XCHACHA_ENVELOPE_MAGIC {
+            let cipher = XChaCha20Poly1305::new(self.0.as_ref().into());
+            let nonce = XNonce::from_slice(&envelope[4..28]);
+            let payload = chacha20poly1305::aead::Payload {
+                msg: &envelope[28..],
+                aad,
+            };
+            if let Ok(pt) = cipher.decrypt(nonce, payload) {
+                return Ok(pt);
+            }
+        }
         if envelope.len() < 12 + 16 {
             return Err(CryptoError::InvalidEnvelope);
         }
@@ -276,7 +293,7 @@ impl fmt::Debug for LocalIdentity {
     }
 }
 
-/// Verifies a domain-separated Ed25519 signature.
+/// Verifies a domain-separated Ed25519 signature strictly (rejects malleable / small-order keys).
 pub fn verify_domain_signature(
     pubkey_bytes: &[u8; 32],
     domain: &[u8],
@@ -288,13 +305,55 @@ pub fn verify_domain_signature(
     let mut buf = Vec::with_capacity(domain.len() + msg.len());
     buf.extend_from_slice(domain);
     buf.extend_from_slice(msg);
-    vk.verify(&buf, &sig)
+    vk.verify_strict(&buf, &sig)
         .map_err(|_| CryptoError::InvalidSignature)
 }
 
-/// Constant-time comparison for 256-bit IPC authentication tokens.
+/// Branchless, leaf constant-time comparison for fixed 32-byte secrets and SHA-256/BLAKE3 digests.
+#[inline(never)]
+pub fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u64;
+    let mut i = 0usize;
+    while i < 32 {
+        let wa = u64::from_ne_bytes([
+            a[i],
+            a[i + 1],
+            a[i + 2],
+            a[i + 3],
+            a[i + 4],
+            a[i + 5],
+            a[i + 6],
+            a[i + 7],
+        ]);
+        let wb = u64::from_ne_bytes([
+            b[i],
+            b[i + 1],
+            b[i + 2],
+            b[i + 3],
+            b[i + 4],
+            b[i + 5],
+            b[i + 6],
+            b[i + 7],
+        ]);
+        diff |= wa ^ wb;
+        i += 8;
+    }
+    core::hint::black_box(diff) == 0
+}
+
+/// Constant-time comparison for IPC authentication tokens and arbitrary-length secret slices.
 pub fn ct_eq_token(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && bool::from(a.ct_eq(b))
+    if a.len() != b.len() {
+        return false;
+    }
+    if let (Ok(a32), Ok(b32)) = (<&[u8; 32]>::try_from(a), <&[u8; 32]>::try_from(b)) {
+        return ct_eq_32(a32, b32);
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    core::hint::black_box(diff) == 0
 }
 
 /// Generates a random 256-bit session token for authenticated local IPC.
@@ -528,5 +587,51 @@ mod tests {
             1_700_000_000,
         );
         receipt.verify().expect("valid receipt");
+    }
+
+    #[test]
+    fn xchacha_seal_and_legacy_chacha_open_compat() {
+        let mk = MasterKey::generate();
+        let key = mk.derive_db_key().expect("derive dek");
+        let aad = b"compat-aad";
+        let plaintext = b"secret contribution history";
+
+        let sealed = key.seal(aad, plaintext).expect("xchacha seal");
+        assert_eq!(&sealed[..4], XCHACHA_ENVELOPE_MAGIC);
+        assert_eq!(key.open(aad, &sealed).expect("xchacha open"), plaintext);
+
+        // Legacy 12-byte nonce ChaCha20-Poly1305 envelope must still decrypt cleanly
+        let legacy_cipher = ChaCha20Poly1305::new(key.0.as_ref().into());
+        let nonce_bytes = [0x42u8; 12];
+        let ct = legacy_cipher
+            .encrypt(
+                Nonce::from_slice(&nonce_bytes),
+                chacha20poly1305::aead::Payload {
+                    msg: plaintext,
+                    aad,
+                },
+            )
+            .expect("legacy encrypt");
+        let mut legacy_env = Vec::with_capacity(12 + ct.len());
+        legacy_env.extend_from_slice(&nonce_bytes);
+        legacy_env.extend_from_slice(&ct);
+        assert_eq!(key.open(aad, &legacy_env).expect("legacy open"), plaintext);
+    }
+
+    #[test]
+    fn ct_eq_32_and_strict_ed25519_verification() {
+        let a = [0xABu8; 32];
+        let mut b = a;
+        assert!(ct_eq_32(&a, &b));
+        assert!(ct_eq_token(&a, &b));
+        b[31] ^= 0x01;
+        assert!(!ct_eq_32(&a, &b));
+        assert!(!ct_eq_token(&a, &b));
+
+        // Small-order Ed25519 identity point must be rejected by verify_strict
+        let mut small_order_pk = [0u8; 32];
+        small_order_pk[0] = 1;
+        let fake_sig = [0u8; 64];
+        assert!(verify_domain_signature(&small_order_pk, b"d", b"m", &fake_sig).is_err());
     }
 }

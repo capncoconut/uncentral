@@ -21,7 +21,7 @@ mkdir -p \
   "$PKG_ROOT/usr/share/applications" \
   "$PKG_ROOT/usr/lib/systemd/user"
 
-for bin in uncentral uncentral-seeder uncentral-ctl; do
+for bin in uncentral uncentral-seeder; do
   if [[ ! -f "${BIN_DIR}/${bin}" ]]; then
     echo "error: missing release binary ${BIN_DIR}/${bin}" >&2
     exit 1
@@ -29,6 +29,7 @@ for bin in uncentral uncentral-seeder uncentral-ctl; do
   cp "${BIN_DIR}/${bin}" "$PKG_ROOT/usr/bin/${bin}"
   chmod 755 "$PKG_ROOT/usr/bin/${bin}"
 done
+ln -sf uncentral "$PKG_ROOT/usr/bin/uncentral-ctl"
 
 cp packaging/linux/uncentral.desktop "$PKG_ROOT/usr/share/applications/uncentral.desktop"
 cp packaging/linux/uncentral.service "$PKG_ROOT/usr/lib/systemd/user/uncentral.service"

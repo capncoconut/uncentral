@@ -239,6 +239,11 @@
     }
   }
 
+  /* Pause infinite GPU animations when the desktop window is blurred or hidden */
+  :global(html[data-window-inactive="1"]) .uc-icon[data-active] :global(svg > g) {
+    animation-play-state: paused !important;
+  }
+
   @media (prefers-reduced-motion: reduce) {
     .uc-icon[data-motion="seeding"][data-active] :global(svg > g:nth-of-type(2)) {
       animation: none;

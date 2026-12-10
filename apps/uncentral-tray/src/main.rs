@@ -41,6 +41,8 @@ struct TrayApp {
     open_window_on_start: bool,
     proxy: EventLoopProxy<UserEvent>,
     view_state: Arc<Mutex<TrayViewModel>>,
+    last_rendered_vm: Option<TrayViewModel>,
+    last_icon_state: Option<icons::TrayVisualState>,
     action_tx: mpsc::Sender<UiAction>,
     id_map: HashMap<MenuId, UiAction>,
 }
@@ -81,12 +83,18 @@ impl TrayApp {
 
     fn rebuild_menu_and_icon(&mut self) {
         let vm = self.snapshot_view_model();
+        if self.tray_icon.is_some() && self.last_rendered_vm.as_ref() == Some(&vm) {
+            return;
+        }
 
         let (menu, id_map) = build_native_menu(&vm);
         self.id_map = id_map;
 
         if let Some(ref tray) = self.tray_icon {
-            let _ = tray.set_icon(Some(build_tray_icon(vm.visual_state)));
+            if self.last_icon_state != Some(vm.visual_state) {
+                let _ = tray.set_icon(Some(build_tray_icon(vm.visual_state)));
+                self.last_icon_state = Some(vm.visual_state);
+            }
             let _ = tray.set_tooltip(Some(&vm.headline));
             tray.set_menu(Some(Box::new(menu)));
         } else {
@@ -96,12 +104,16 @@ impl TrayApp {
                 .with_icon(build_tray_icon(vm.visual_state))
                 .build()
             {
-                Ok(t) => self.tray_icon = Some(t),
+                Ok(t) => {
+                    self.tray_icon = Some(t);
+                    self.last_icon_state = Some(vm.visual_state);
+                }
                 Err(err) => error!(error = %err, "failed to create native system tray icon"),
             }
         }
 
         self.push_state_to_webview(&vm);
+        self.last_rendered_vm = Some(vm);
     }
 }
 
@@ -161,19 +173,24 @@ impl ApplicationHandler<UserEvent> for TrayApp {
         window_id: WindowId,
         event: WindowEvent,
     ) {
+        let mut should_destroy_window = false;
         if let Some(ref win) = self.window
             && win.id() == window_id
         {
             match event {
                 WindowEvent::CloseRequested => {
-                    // Hide back to menu bar / system tray instead of quitting the background seeder.
-                    win.hide();
+                    // Destroy the native WebView on close so WebContent/GPU helper processes release
+                    // ~150-250 MB RAM and 0% GPU while Uncentral stays alive in the menu bar / tray.
+                    should_destroy_window = true;
                 }
                 WindowEvent::Resized(size) => {
                     win.handle_resize(size);
                 }
                 _ => {}
             }
+        }
+        if should_destroy_window {
+            self.window = None;
         }
     }
 }
@@ -312,6 +329,29 @@ fn build_native_menu(vm: &TrayViewModel) -> (Menu, HashMap<MenuId, UiAction>) {
 }
 
 fn main() -> Result<()> {
+    // Unix multicall dispatch: invoking via `uncentral-ctl` symlink (or `uncentral ctl ...`)
+    // executes the CLI/MCP gateway directly with zero GUI/WebView/AppKit initialization,
+    // eliminating the duplicate 6 MB binary from macOS .app and Linux packages.
+    #[cfg(unix)]
+    {
+        let mut raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+        let invoked_as_ctl = raw_args
+            .first()
+            .and_then(|p| std::path::Path::new(p).file_name())
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| name == "uncentral-ctl" || name.starts_with("uncentral-ctl."));
+        if invoked_as_ctl {
+            return uncentral_cli::run_from_args(raw_args);
+        }
+        if raw_args.get(1).and_then(|a| a.to_str()) == Some("ctl") {
+            raw_args.remove(1);
+            if let Some(first) = raw_args.first_mut() {
+                *first = std::ffi::OsString::from("uncentral-ctl");
+            }
+            return uncentral_cli::run_from_args(raw_args);
+        }
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -352,10 +392,11 @@ fn main() -> Result<()> {
     let view_state = Arc::new(Mutex::new(TrayViewModel::default()));
     let (action_tx, action_rx) = mpsc::channel::<UiAction>(32);
 
-    // Run async control plane on dedicated Tokio runtime thread
+    // Run async control plane on dedicated capped-thread Tokio runtime (2 workers keeps RSS & wakeups minimal)
     let bg_view = Arc::clone(&view_state);
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
             .enable_all()
             .thread_name("uncentral-core")
             .build()
@@ -385,6 +426,8 @@ fn main() -> Result<()> {
         open_window_on_start: !start_in_background,
         proxy: proxy_window,
         view_state,
+        last_rendered_vm: None,
+        last_icon_state: None,
         action_tx,
         id_map: HashMap::new(),
     };
