@@ -2,6 +2,7 @@
 //! monotonic session revisions, `"receipt": "changed"` delta compression, and `plan_only` dry runs.
 
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
@@ -11,17 +12,24 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use uncentral_adaptive::evaluate_budget;
-use uncentral_cache_writer::{StagedFile, commit_to_huggingface_cache, default_hf_hub_cache_dir};
+use uncentral_cache_writer::{
+    StagedFile, commit_to_huggingface_cache, commit_to_huggingface_dataset_cache,
+    default_hf_hub_cache_dir,
+};
 use uncentral_core::{AppConfig, NetworkMode, SeedingStrength, StealthConfig, format_bytes_human};
 use uncentral_crypto::LocalIdentity;
-use uncentral_discovery::fetch_catalog_from_relay;
-use uncentral_discovery::pirateface::lookup_pirateface_listing;
+use uncentral_discovery::p2p::download_from_peers;
+use uncentral_discovery::pirateface::{fetch_pirateface_torrent, lookup_pirateface_listing};
+use uncentral_discovery::{fetch_catalog_from_relay, parse_magnet_infohashes};
 use uncentral_hasher::{
-    TorrentProfile, apply_official_sha256_map, fetch_hf_official_sha256_map, hash_and_verify_model,
-    synthesize_hybrid_torrent_with_options,
+    TorrentProfile, apply_official_sha256_map, fetch_hf_official_sha256_map_for_kind,
+    hash_and_verify_model, synthesize_hybrid_torrent_with_options,
 };
 use uncentral_platform::{AppPaths, collect_system_snapshot, detect_hash_concurrency_for_path};
 use uncentral_points::LocalPointsState;
+use uncentral_scanner::dataset_guard::{
+    validate_dataset_file_on_disk, validate_torrent_file_list_for_dataset,
+};
 use uncentral_scanner::{ScanRoots, scan_all_async};
 use uncentral_storage::EncryptedStore;
 
@@ -108,7 +116,7 @@ pub struct ScanSpec {
     pub extra_dirs: Vec<PathBuf>,
 }
 
-/// Parameters for `ensure_model` goal (cache-first local lookup -> BEP-19 HF install).
+/// Parameters for `ensure_model` goal (cache-first local lookup -> BEP-19 HF or pure-P2P install).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelEnsureSpec {
     pub repo_id: String,
@@ -120,6 +128,12 @@ pub struct ModelEnsureSpec {
     pub online: bool,
     #[serde(default)]
     pub profile: ProfileParam,
+    #[serde(default)]
+    pub dataset: bool,
+    #[serde(default)]
+    pub magnet: Option<String>,
+    #[serde(default)]
+    pub peers: Vec<String>,
     #[serde(default)]
     pub extra_dirs: Vec<PathBuf>,
 }
@@ -489,11 +503,19 @@ async fn describe_plan(
             extra.extend(spec.extra_dirs.clone());
             let roots = ScanRoots::discover_default(&extra);
             let found = scan_all_async(roots).await;
-            let hit = find_local_match(&found, &spec.repo_id);
+            let hit = find_local_match(&found, &spec.repo_id, spec.dataset);
+            let planned_action = if hit.is_some() {
+                "local_cache_hit"
+            } else if spec.magnet.is_some() {
+                "download_via_p2p_bittorrent_swarm"
+            } else {
+                "download_via_bep19_hf_web_seed_with_p2p_fallback"
+            };
             json!({
-                "action": if hit.is_some() { "local_cache_hit" } else { "download_via_bep19_hf_web_seed" },
+                "action": planned_action,
                 "repo_id": spec.repo_id,
                 "rev": spec.rev,
+                "dataset": spec.dataset,
                 "local_cache_hit": hit.is_some(),
                 "local_path": hit.map(|m| redact_home_path(&m.root_path)),
                 "target_hf_cache": redact_home_path(&default_hf_hub_cache_dir()),
@@ -528,14 +550,17 @@ async fn describe_plan(
 fn find_local_match<'a>(
     models: &'a [uncentral_core::DetectedModel],
     repo_id: &str,
+    is_dataset: bool,
 ) -> Option<&'a uncentral_core::DetectedModel> {
     let needle = repo_id.trim().to_ascii_lowercase();
     models.iter().find(|m| {
-        m.hf_repo_id
-            .as_deref()
-            .is_some_and(|r| r.eq_ignore_ascii_case(&needle))
-            || m.display_name.eq_ignore_ascii_case(&needle)
-            || m.id.eq_ignore_ascii_case(&needle)
+        m.is_dataset() == is_dataset
+            && (m
+                .hf_repo_id
+                .as_deref()
+                .is_some_and(|r| r.eq_ignore_ascii_case(&needle))
+                || m.display_name.eq_ignore_ascii_case(&needle)
+                || m.id.eq_ignore_ascii_case(&needle))
     })
 }
 
@@ -597,7 +622,13 @@ async fn run_scan(spec: &ScanSpec, store: &EncryptedStore) -> Result<Value> {
             if spec.online
                 && let (Some(repo), Some(rev)) = (m.hf_repo_id.as_deref(), m.hf_revision.as_deref())
             {
-                let map = fetch_hf_official_sha256_map(repo, rev, &config.network_mode).await;
+                let map = fetch_hf_official_sha256_map_for_kind(
+                    repo,
+                    rev,
+                    m.is_dataset(),
+                    &config.network_mode,
+                )
+                .await;
                 apply_official_sha256_map(m, &map);
             }
             let conc = detect_hash_concurrency_for_path(&m.root_path);
@@ -649,7 +680,7 @@ async fn run_ensure_model(
     let roots = ScanRoots::discover_default(&extra);
     let mut models = scan_all_async(roots).await;
 
-    if let Some(m) = find_local_match(&models, &spec.repo_id).cloned() {
+    if let Some(m) = find_local_match(&models, &spec.repo_id, spec.dataset).cloned() {
         let mut model = m;
         let mut infohash = None;
         let mut magnet_uri = None;
@@ -661,8 +692,17 @@ async fn run_ensure_model(
                 && let (Some(repo), Some(rev)) =
                     (model.hf_repo_id.as_deref(), model.hf_revision.as_deref())
             {
-                let map = fetch_hf_official_sha256_map(repo, rev, &config.network_mode).await;
-                if let Ok(Some(pf)) = lookup_pirateface_listing(repo, &config.network_mode).await {
+                let map = fetch_hf_official_sha256_map_for_kind(
+                    repo,
+                    rev,
+                    model.is_dataset(),
+                    &config.network_mode,
+                )
+                .await;
+                if !model.is_dataset()
+                    && let Ok(Some(pf)) =
+                        lookup_pirateface_listing(repo, &config.network_mode).await
+                {
                     pirateface_seeders = Some(pf.seeders);
                 }
                 apply_official_sha256_map(&mut model, &map);
@@ -696,30 +736,135 @@ async fn run_ensure_model(
         }));
     }
 
-    // Check Pirate Face fail-open for live swarm metadata & offline SHA-256 digests.
-    let pf_listing = lookup_pirateface_listing(&spec.repo_id, &config.network_mode)
-        .await
-        .ok()
-        .flatten();
+    // Check Pirate Face fail-open for live swarm metadata & offline SHA-256 digests (models).
+    let pf_listing = if spec.dataset {
+        None
+    } else {
+        lookup_pirateface_listing(&spec.repo_id, &config.network_mode)
+            .await
+            .ok()
+            .flatten()
+    };
 
-    // Not found locally: install directly into the native Hugging Face Hub cache via parallel
-    // multi-stream BEP-19 web seeds.
+    let explicit_peers: Vec<SocketAddr> = spec
+        .peers
+        .iter()
+        .filter_map(|p| p.parse::<SocketAddr>().ok())
+        .collect();
+
     models.clear();
-    let snap = download_to_real_hf_cache(&spec.repo_id, &spec.rev, paths, &config).await?;
-    Ok(json!({
-        "repo_id": spec.repo_id,
-        "rev": spec.rev,
-        "cache_hit": false,
-        "ecosystem": "Hugging Face",
-        "snapshot_path": redact_home_path(&snap),
-        "verified": true,
-        "source": "parallel_range_bep19_web_seed",
-        "pirateface_match": pf_listing.as_ref().map(|pf| json!({
-            "seeders": pf.seeders,
-            "infohash": pf.hybrid_infohash().map(|h| h.canonical_id()),
-            "magnet": pf.magnet,
+    let ecosystem_label = if spec.dataset {
+        "Hugging Face Dataset"
+    } else {
+        "Hugging Face"
+    };
+
+    // 1. If caller explicitly passed a magnet URI, install directly from P2P swarm (zero HF contact).
+    if let Some(ref magnet) = spec.magnet {
+        let snap = download_magnet_to_hf_cache(
+            magnet,
+            &spec.repo_id,
+            &spec.rev,
+            spec.dataset,
+            &explicit_peers,
+            None,
+            paths,
+            &config,
+        )
+        .await?;
+        return Ok(json!({
+            "repo_id": spec.repo_id,
+            "rev": spec.rev,
+            "cache_hit": false,
+            "ecosystem": ecosystem_label,
+            "snapshot_path": redact_home_path(&snap),
+            "verified": true,
+            "source": "p2p_bittorrent_swarm",
+        }));
+    }
+
+    // 2. Try fast parallel BEP-19 HF web seeds first; if HF is down, deleted, or restricted
+    // (401/403/404/5xx), automatically fall back to pure P2P BitTorrent via Pirate Face or Nostr!
+    match download_to_real_hf_cache_for_kind(&spec.repo_id, &spec.rev, spec.dataset, paths, &config)
+        .await
+    {
+        Ok(snap) => Ok(json!({
+            "repo_id": spec.repo_id,
+            "rev": spec.rev,
+            "cache_hit": false,
+            "ecosystem": ecosystem_label,
+            "snapshot_path": redact_home_path(&snap),
+            "verified": true,
+            "source": "parallel_range_bep19_web_seed",
+            "pirateface_match": pf_listing.as_ref().map(|pf| json!({
+                "seeders": pf.seeders,
+                "infohash": pf.hybrid_infohash().map(|h| h.canonical_id()),
+                "magnet": pf.magnet,
+            })),
         })),
-    }))
+        Err(hf_err) => {
+            // Attempt automatic decentralized P2P fallback (Pirate Face -> Nostr NIP-94 -> DHT/LSD/ut_metadata)
+            let mut fallback_magnet: Option<String> =
+                pf_listing.as_ref().and_then(|pf| pf.magnet.clone());
+            let mut prebuilt_torrent: Option<Vec<u8>> = None;
+
+            if let Some(ref pf) = pf_listing {
+                prebuilt_torrent = fetch_pirateface_torrent(pf, &config.network_mode)
+                    .await
+                    .ok()
+                    .flatten();
+            }
+            if fallback_magnet.is_none() {
+                for relay in &config.nostr_relays {
+                    if let NetworkMode::Stealth(ref cfg) = config.network_mode
+                        && !cfg.is_relay_allowed(relay)
+                    {
+                        continue;
+                    }
+                    if let Ok(listings) =
+                        fetch_catalog_from_relay(relay, 50, &config.network_mode).await
+                        && let Some(hit) = listings.into_iter().find(|l| {
+                            l.hf_repo_id
+                                .as_deref()
+                                .is_some_and(|r| r.eq_ignore_ascii_case(&spec.repo_id))
+                                || l.display_name.eq_ignore_ascii_case(&spec.repo_id)
+                        })
+                    {
+                        fallback_magnet = Some(hit.magnet_uri);
+                        break;
+                    }
+                }
+            }
+
+            if let Some(magnet) = fallback_magnet {
+                let snap = download_magnet_to_hf_cache(
+                    &magnet,
+                    &spec.repo_id,
+                    &spec.rev,
+                    spec.dataset,
+                    &explicit_peers,
+                    prebuilt_torrent.as_deref(),
+                    paths,
+                    &config,
+                )
+                .await
+                .with_context(|| {
+                    format!("HF failed ({hf_err}) and P2P fallback download also failed")
+                })?;
+                return Ok(json!({
+                    "repo_id": spec.repo_id,
+                    "rev": spec.rev,
+                    "cache_hit": false,
+                    "ecosystem": ecosystem_label,
+                    "snapshot_path": redact_home_path(&snap),
+                    "verified": true,
+                    "source": "p2p_bittorrent_fallback_hf_unavailable",
+                }));
+            }
+
+            Err(hf_err)
+        }
+    }
 }
 
 async fn run_catalog(spec: &CatalogQuerySpec, store: &EncryptedStore) -> Result<Value> {
@@ -944,11 +1089,23 @@ async fn download_file_streaming(
     Ok(())
 }
 
-/// Downloads a Hugging Face repository via concurrent multi-stream BEP-19 web seeds and commits
-/// it atomically into the real local Hugging Face Hub cache (`~/.cache/huggingface/hub`).
+/// Downloads a Hugging Face model repository via concurrent multi-stream BEP-19 web seeds and
+/// commits it atomically into the real local Hugging Face Hub cache (`~/.cache/huggingface/hub`).
 pub async fn download_to_real_hf_cache(
     repo_id: &str,
     rev: &str,
+    paths: &AppPaths,
+    config: &AppConfig,
+) -> Result<PathBuf> {
+    download_to_real_hf_cache_for_kind(repo_id, rev, false, paths, config).await
+}
+
+/// Downloads either a Hugging Face model (`is_dataset = false`) or pure-data dataset
+/// (`is_dataset = true`, enforced by `dataset_guard` pre- and post-download) into the native HF cache.
+pub async fn download_to_real_hf_cache_for_kind(
+    repo_id: &str,
+    rev: &str,
+    is_dataset: bool,
     paths: &AppPaths,
     config: &AppConfig,
 ) -> Result<PathBuf> {
@@ -991,7 +1148,14 @@ pub async fn download_to_real_hf_cache(
         bail!("invalid Hugging Face revision: {rev}");
     }
 
-    let tree_url = format!("https://huggingface.co/api/models/{repo_id}/tree/{rev}?recursive=true");
+    let api_kind = if is_dataset { "datasets" } else { "models" };
+    let resolve_prefix = if is_dataset {
+        format!("https://huggingface.co/datasets/{repo_id}/resolve/{rev}")
+    } else {
+        format!("https://huggingface.co/{repo_id}/resolve/{rev}")
+    };
+    let tree_url =
+        format!("https://huggingface.co/api/{api_kind}/{repo_id}/tree/{rev}?recursive=true");
     let files: Vec<HfApiFile> = client
         .get(&tree_url)
         .send()
@@ -1000,26 +1164,36 @@ pub async fn download_to_real_hf_cache(
         .json()
         .await?;
 
-    let staging = paths.staging_dir.join(repo_id.replace('/', "--"));
-    tokio::fs::create_dir_all(&staging).await?;
-
     let file_entries: Vec<HfApiFile> = files
         .into_iter()
         .filter(|f| f.entry_type == "file")
         .collect();
 
+    // Pre-download pure-data dataset safety gate: blocks `.py` loaders, pickles, executables, etc.
+    if is_dataset {
+        let rel_paths: Vec<String> = file_entries.iter().map(|f| f.path.clone()).collect();
+        validate_torrent_file_list_for_dataset(&rel_paths)
+            .map_err(|e| anyhow::anyhow!("blocked unsafe dataset before download: {e}"))?;
+    }
+
+    let staging = paths.staging_dir.join(repo_id.replace('/', "--"));
+    tokio::fs::create_dir_all(&staging).await?;
+
     let downloaded: Vec<Result<StagedFile>> = stream::iter(file_entries)
         .map(|entry| {
             let client = client.clone();
             let staging = staging.clone();
-            let repo_id = repo_id.to_owned();
-            let rev = rev.to_owned();
+            let resolve_prefix = resolve_prefix.clone();
             async move {
                 let clean_rel = validate_remote_rel_path(&entry.path)?;
                 let url_path = clean_rel.to_string_lossy().replace('\\', "/");
-                let dl_url = format!("https://huggingface.co/{repo_id}/resolve/{rev}/{url_path}");
+                let dl_url = format!("{resolve_prefix}/{url_path}");
                 let dest = staging.join(&clean_rel);
                 download_file_streaming(&client, &dl_url, &dest, entry.size).await?;
+                if is_dataset && let Err(reason) = validate_dataset_file_on_disk(&url_path, &dest) {
+                    let _ = tokio::fs::remove_file(&dest).await;
+                    bail!("blocked unsafe dataset file '{url_path}': {reason}");
+                }
                 let is_lfs = entry.lfs.is_some();
                 let expected_sha256 = entry.lfs.map(|l| l.oid);
                 Ok(StagedFile {
@@ -1040,7 +1214,65 @@ pub async fn download_to_real_hf_cache(
     }
 
     let hub_dir = default_hf_hub_cache_dir();
-    let snap = commit_to_huggingface_cache(&hub_dir, repo_id, rev, &staged)?;
+    let snap = if is_dataset {
+        commit_to_huggingface_dataset_cache(&hub_dir, repo_id, rev, &staged)?
+    } else {
+        commit_to_huggingface_cache(&hub_dir, repo_id, rev, &staged)?
+    };
+    let _ = tokio::fs::remove_dir_all(&staging).await;
+    Ok(snap)
+}
+
+/// Downloads a model or dataset directly from BitTorrent swarm peers (zero Hugging Face contact)
+/// using BEP-5 DHT, BEP-14 LAN LSD, BEP-9 `ut_metadata`, and BEP-3 verified piece transfer, then
+/// installs it atomically into the native Hugging Face cache (`models--*` or `datasets--*`).
+#[allow(clippy::too_many_arguments)]
+pub async fn download_magnet_to_hf_cache(
+    magnet_uri: &str,
+    repo_id: &str,
+    rev: &str,
+    is_dataset: bool,
+    seed_peers: &[SocketAddr],
+    prebuilt_torrent: Option<&[u8]>,
+    paths: &AppPaths,
+    config: &AppConfig,
+) -> Result<PathBuf> {
+    let infohash = parse_magnet_infohashes(magnet_uri);
+    if infohash.v1.is_none() && infohash.v2.is_none() {
+        bail!("magnet URI contains no valid btih or btmh infohash");
+    }
+    let staging = paths
+        .staging_dir
+        .join(format!("p2p-{}", repo_id.replace('/', "--")));
+    let _ = tokio::fs::remove_dir_all(&staging).await;
+
+    let swarm = download_from_peers(
+        infohash,
+        seed_peers,
+        prebuilt_torrent,
+        &staging,
+        is_dataset,
+        &config.network_mode,
+    )
+    .await?;
+
+    let staged: Vec<StagedFile> = swarm
+        .files
+        .into_iter()
+        .map(|f| StagedFile {
+            relative_path: f.relative_path,
+            staged_path: f.staged_path,
+            expected_sha256: Some(f.sha256_hex),
+            is_lfs: f.size_bytes >= 1024 * 1024,
+        })
+        .collect();
+
+    let hub_dir = default_hf_hub_cache_dir();
+    let snap = if is_dataset {
+        commit_to_huggingface_dataset_cache(&hub_dir, repo_id, rev, &staged)?
+    } else {
+        commit_to_huggingface_cache(&hub_dir, repo_id, rev, &staged)?
+    };
     let _ = tokio::fs::remove_dir_all(&staging).await;
     Ok(snap)
 }

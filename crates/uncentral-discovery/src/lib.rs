@@ -6,6 +6,7 @@
 //! - Optional, unlinkable GitHub OAuth Device Flow leaderboard linking
 //! - Optional anonymized network-health counters using throwaway ephemeral keys
 
+pub mod p2p;
 pub mod pirateface;
 
 use std::collections::HashMap;
@@ -175,8 +176,21 @@ pub fn build_nip94_model_event(
     magnet_uri: &str,
 ) -> Result<NostrEvent, DiscoveryError> {
     let infohash = model.infohash.ok_or(DiscoveryError::InvalidKey)?;
+    let tag_topic = if model.is_dataset() {
+        "uncentral-dataset"
+    } else {
+        "uncentral-model"
+    };
     let mut tags = vec![
-        vec![String::from("t"), String::from("uncentral-model")],
+        vec![String::from("t"), String::from(tag_topic)],
+        vec![
+            String::from("asset"),
+            String::from(if model.is_dataset() {
+                "dataset"
+            } else {
+                "model"
+            }),
+        ],
         vec![String::from("m"), String::from("application/x-bittorrent")],
         vec![String::from("magnet"), magnet_uri.to_owned()],
         vec![String::from("size"), model.total_bytes.to_string()],

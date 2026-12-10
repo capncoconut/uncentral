@@ -60,15 +60,16 @@ Use **MCP `uncentral_achieve`** when attached, or **`uncentral-ctl <cmd> --json`
 /// `uncentral-ctl cards`.
 pub const CARDS_COMPACT: &str = r#"Uncentral compact card (`uncentral_achieve` MCP / `uncentral-ctl` CLI):
 - Goals: ["status" | "scan" | "ensure_model" | "catalog" | "configure" | "panic"]
-- Ensure local/download into real HF cache: {"goals":["ensure_model"],"model":{"repo_id":"org/model","rev":"main","verify":true,"profile":"auto"}}
-- Scan local caches (BLAKE3 early-cutoff): {"goals":["scan"],"scan":{"verify":true,"online":false,"profile":"auto"}}
-- Profiles: "auto" (PirateFace-compat for HF, UncentralFast for Ollama/MLX/LM Studio/loose), "compat", "fast"
+- Ensure local/download into real HF cache (auto P2P fallback if HF is down): {"goals":["ensure_model"],"model":{"repo_id":"org/model","rev":"main","dataset":false,"verify":true,"profile":"auto"}}
+- Direct zero-HF P2P magnet install (with optional LAN/known peers): {"goals":["ensure_model"],"model":{"repo_id":"org/model","magnet":"magnet:?xt=urn:btih:...","dataset":false,"peers":["ip:port"]}}
+- Scan local caches (models + verified pure-data datasets, BLAKE3 early-cutoff): {"goals":["scan"],"scan":{"verify":true,"online":false,"profile":"auto"}}
+- Profiles: "auto" (PirateFace-compat for HF, UncentralFast for datasets/Ollama/MLX/LM Studio/loose), "compat", "fast"
 - Query Nostr NIP-94 catalog: {"goals":["catalog"],"catalog_query":{"query":"qwen","verified_only":true,"limit":20}}
 - Configure node atomically: {"goals":["configure"],"configure":{"strength":"balanced","sharing":true,"stealth":false}}
 - Dry-run any goal graph: add "plan_only":true
 - Follow-up delta receipt (save tokens): pass "revision":<last>,"receipt":"changed"
 - Emergency stop (gated): {"goals":["panic"],"confirm_panic":true,"rotate_identity":false}
-- CLI equivalents (same JSON): uncentral-ctl status|scan|ensure|pirateface|catalog|config|achieve|cards --json"#;
+- CLI equivalents (same JSON): uncentral-ctl status|scan|ensure|download|download-magnet|pirateface|catalog|config|achieve|cards --json"#;
 
 /// Ready-to-paste prompt shown at the end of onboarding and via `uncentral-ctl agent prompt`.
 pub const AGENT_ONBOARDING_PROMPT: &str = r#"You have access to Uncentral (`uncentral-ctl`) for decentralized P2P open-weight AI model management (native Hugging Face, Ollama, MLX, and LM Studio caches, SHA-256 verification, BEP-19 web seeds, and Nostr NIP-94 catalog).

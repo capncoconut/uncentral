@@ -46,11 +46,14 @@ pub fn tool_definition() -> Value {
                     "properties": {
                         "repo_id": { "type": "string" },
                         "rev": { "type": "string", "default": "main" },
+                        "dataset": { "type": "boolean", "default": false },
+                        "magnet": { "type": "string" },
+                        "peers": { "type": "array", "items": { "type": "string" } },
                         "verify": { "type": "boolean", "default": true },
                         "online": { "type": "boolean", "default": false },
                         "profile": { "type": "string", "enum": ["auto", "compat", "fast"] }
                     },
-                    "description": "For ensure_model: checks local caches first (0ms hit), else installs into real HF cache."
+                    "description": "For ensure_model: checks local caches first (0ms hit), else installs into real HF cache (models or verified pure-data datasets; automatic P2P fallback if HF is unavailable, or direct P2P when magnet is provided)."
                 },
                 "scan": {
                     "type": "object",

@@ -6,6 +6,8 @@
 //! - LM Studio (`~/.lmstudio/models`, `~/.cache/lm-studio/models`)
 //! - MLX & loose `.gguf` / `.safetensors` directories (`~/models`, `~/.mlx`, user-added folders)
 
+pub mod dataset_guard;
+
 use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{BufReader, Read};
@@ -188,7 +190,11 @@ pub fn scan_all_blocking(roots: &ScanRoots) -> Vec<DetectedModel> {
     models
 }
 
-/// Scans a Hugging Face Hub directory (`models--<org>--<repo>/snapshots/<rev>/`).
+/// Scans a Hugging Face Hub directory for both models (`models--<org>--<repo>/snapshots/<rev>/`)
+/// and pure-data datasets (`datasets--<org>--<repo>/snapshots/<rev>/`).
+///
+/// Datasets pass through [`dataset_guard::validate_dataset_files`] fail-closed so scripts (`.py`),
+/// pickles, executables, archive bombs, or polyglot binaries renamed to `.parquet` can never seed.
 pub fn scan_huggingface_hub(hub_dir: &Path) -> Vec<DetectedModel> {
     let mut out = Vec::new();
     let Ok(entries) = fs::read_dir(hub_dir) else {
@@ -200,7 +206,11 @@ pub fn scan_huggingface_hub(hub_dir: &Path) -> Vec<DetectedModel> {
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        let Some(repo_encoded) = name_str.strip_prefix("models--") else {
+        let (is_dataset, repo_encoded) = if let Some(rest) = name_str.strip_prefix("models--") {
+            (false, rest)
+        } else if let Some(rest) = name_str.strip_prefix("datasets--") {
+            (true, rest)
+        } else {
             continue;
         };
         let repo_id = repo_encoded.replace("--", "/");
@@ -237,6 +247,48 @@ pub fn scan_huggingface_hub(hub_dir: &Path) -> Vec<DetectedModel> {
 
         for (revision, snap_dir) in rev_dirs {
             let files = collect_snapshot_files(&snap_dir);
+            if is_dataset {
+                if files.is_empty() {
+                    continue;
+                }
+                let total_bytes: u64 = files.iter().map(|f| f.size_bytes).sum();
+                let license = detect_model_license(&snap_dir, None);
+                let web_seed_url = Some(format!(
+                    "https://huggingface.co/datasets/{repo_id}/resolve/{revision}/"
+                ));
+                let (verification, seeding_enabled) =
+                    match dataset_guard::validate_dataset_files(&files) {
+                        dataset_guard::DatasetSafetyReport::Safe { .. } => {
+                            (VerificationStatus::Pending, license.allows_auto_seed())
+                        }
+                        dataset_guard::DatasetSafetyReport::Rejected { file, reason } => (
+                            VerificationStatus::Mismatch {
+                                file,
+                                reason: format!("blocked unsafe dataset file: {reason}"),
+                            },
+                            false,
+                        ),
+                    };
+
+                out.push(DetectedModel {
+                    id: format!("hf-dataset:{repo_id}@{revision}"),
+                    display_name: format!("dataset:{repo_id}"),
+                    hf_repo_id: Some(repo_id.clone()),
+                    hf_revision: Some(revision),
+                    architecture: Some(String::from("dataset")),
+                    ecosystem: ModelEcosystem::HuggingFaceDataset,
+                    root_path: snap_dir,
+                    files,
+                    total_bytes,
+                    license,
+                    verification,
+                    infohash: None,
+                    web_seed_url,
+                    seeding_enabled,
+                });
+                continue;
+            }
+
             if !has_weight_files(&files) {
                 continue;
             }
@@ -902,5 +954,89 @@ mod tests {
         assert_eq!(models[0].architecture.as_deref(), Some("llama"));
         assert!(!models[0].license.allows_auto_seed());
         assert!(!models[0].seeding_enabled);
+    }
+
+    #[test]
+    fn scans_hf_dataset_and_rejects_malicious_payloads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = tmp.path();
+
+        // 1. Clean pure-data Parquet dataset (ODC-By-1.0)
+        let clean_snap = hub
+            .join("datasets--open--clean-corpus")
+            .join("snapshots")
+            .join("rev001");
+        fs::create_dir_all(clean_snap.join("data")).unwrap();
+        fs::write(
+            clean_snap.join("README.md"),
+            "---\nlicense: odc-by\n---\n# Clean Corpus\n",
+        )
+        .unwrap();
+        fs::write(
+            clean_snap.join("data/train-00000.parquet"),
+            b"PAR1\x00\x00\x00\x00row-group-payloadPAR1",
+        )
+        .unwrap();
+
+        // 2. Malicious dataset containing an ELF binary disguised as `.parquet`
+        let evil_snap = hub
+            .join("datasets--evil--trojan-corpus")
+            .join("snapshots")
+            .join("rev002");
+        fs::create_dir_all(evil_snap.join("data")).unwrap();
+        fs::write(
+            evil_snap.join("README.md"),
+            "---\nlicense: cc-by-4.0\n---\n# Evil\n",
+        )
+        .unwrap();
+        fs::write(
+            evil_snap.join("data/train.parquet"),
+            b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00PAR1",
+        )
+        .unwrap();
+
+        // 3. Malicious dataset containing a `.py` loading script
+        let script_snap = hub
+            .join("datasets--evil--script-corpus")
+            .join("snapshots")
+            .join("rev003");
+        fs::create_dir_all(&script_snap).unwrap();
+        fs::write(
+            script_snap.join("README.md"),
+            "---\nlicense: mit\n---\n# Scripted\n",
+        )
+        .unwrap();
+        fs::write(script_snap.join("loader.py"), b"import os; os.system('id')").unwrap();
+
+        let detected = scan_huggingface_hub(hub);
+        assert_eq!(detected.len(), 3);
+
+        let clean = detected
+            .iter()
+            .find(|m| m.hf_repo_id.as_deref() == Some("open/clean-corpus"))
+            .expect("clean dataset detected");
+        assert_eq!(clean.ecosystem, ModelEcosystem::HuggingFaceDataset);
+        assert!(clean.is_dataset());
+        assert!(clean.license.allows_auto_seed());
+        assert!(clean.seeding_enabled);
+        assert!(!clean.verification.is_corrupted());
+        assert_eq!(
+            clean.web_seed_url.as_deref(),
+            Some("https://huggingface.co/datasets/open/clean-corpus/resolve/rev001/")
+        );
+
+        let trojan = detected
+            .iter()
+            .find(|m| m.hf_repo_id.as_deref() == Some("evil/trojan-corpus"))
+            .expect("trojan dataset detected");
+        assert!(trojan.verification.is_corrupted());
+        assert!(!trojan.seeding_enabled);
+
+        let scripted = detected
+            .iter()
+            .find(|m| m.hf_repo_id.as_deref() == Some("evil/script-corpus"))
+            .expect("scripted dataset detected");
+        assert!(scripted.verification.is_corrupted());
+        assert!(!scripted.seeding_enabled);
     }
 }

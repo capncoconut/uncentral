@@ -177,6 +177,7 @@ impl HybridInfoHash {
 #[non_exhaustive]
 pub enum ModelEcosystem {
     HuggingFace,
+    HuggingFaceDataset,
     Ollama,
     LmStudio,
     Mlx,
@@ -187,6 +188,7 @@ impl fmt::Display for ModelEcosystem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::HuggingFace => f.write_str("Hugging Face"),
+            Self::HuggingFaceDataset => f.write_str("Hugging Face Dataset"),
             Self::Ollama => f.write_str("Ollama"),
             Self::LmStudio => f.write_str("LM Studio"),
             Self::Mlx => f.write_str("MLX"),
@@ -303,6 +305,13 @@ pub struct DetectedModel {
     pub web_seed_url: Option<String>,
     /// Whether the user has enabled seeding for this model.
     pub seeding_enabled: bool,
+}
+
+impl DetectedModel {
+    /// Returns true if this detected asset is an open-data ML dataset rather than model weights.
+    pub const fn is_dataset(&self) -> bool {
+        matches!(self.ecosystem, ModelEcosystem::HuggingFaceDataset)
+    }
 }
 
 /// Single user-facing strength slider controlling adaptive aggressiveness.

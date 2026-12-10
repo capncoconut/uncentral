@@ -33,3 +33,4 @@ tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+uncentral-discovery = { workspace = true }

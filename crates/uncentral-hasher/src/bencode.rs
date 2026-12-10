@@ -88,6 +88,14 @@ impl BencodeValue {
         }
     }
 
+    /// Returns a list slice if this value is `List`.
+    pub fn as_list(&self) -> Option<&[Self]> {
+        match self {
+            Self::List(l) => Some(l),
+            _ => None,
+        }
+    }
+
     /// Returns a byte slice if this value is `Bytes`.
     pub fn as_bytes(&self) -> Option<&[u8]> {
         match self {

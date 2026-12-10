@@ -3,7 +3,13 @@ export interface NativeModelSnapshot {
   name: string;
   repoId?: string;
   revision?: string;
-  ecosystem: "Hugging Face" | "MLX" | "Ollama" | "LM Studio" | "Local Weights";
+  ecosystem:
+    | "Hugging Face"
+    | "Hugging Face Dataset"
+    | "MLX"
+    | "Ollama"
+    | "LM Studio"
+    | "Local Weights";
   sizeBytes: number;
   license: string;
   autoSeedEligible: boolean;

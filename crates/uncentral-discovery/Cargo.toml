@@ -10,7 +10,11 @@ workspace = true
 
 [dependencies]
 uncentral-core = { workspace = true }
+uncentral-hasher = { workspace = true }
+uncentral-scanner = { workspace = true }
+blake3 = { workspace = true }
 k256 = { workspace = true }
+sha1 = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
 serde = { workspace = true }
@@ -27,3 +31,6 @@ tracing = { workspace = true }
 rand = { workspace = true }
 chrono = { workspace = true }
 zeroize = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

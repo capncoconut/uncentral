@@ -20,7 +20,7 @@ use uncentral_core::{
 use uncentral_crypto::{LocalIdentity, generate_session_token};
 use uncentral_discovery::{LanCatalogBeacon, build_anonymous_nip94_model_event, publish_to_relay};
 use uncentral_hasher::{
-    SynthesizedTorrent, apply_official_sha256_map, fetch_hf_official_sha256_map,
+    SynthesizedTorrent, apply_official_sha256_map, fetch_hf_official_sha256_map_for_kind,
     hash_and_verify_model, synthesize_hybrid_torrent,
 };
 use uncentral_ipc::{
@@ -140,6 +140,7 @@ impl TrayViewModel {
             .map(|m| {
                 let ecosystem = match m.ecosystem {
                     ModelEcosystem::HuggingFace => "Hugging Face",
+                    ModelEcosystem::HuggingFaceDataset => "Hugging Face Dataset",
                     ModelEcosystem::Ollama => "Ollama",
                     ModelEcosystem::LmStudio => "LM Studio",
                     ModelEcosystem::Mlx => "MLX",
@@ -831,7 +832,13 @@ fn spawn_background_scan(
 
         for mut m in discovered {
             if let (Some(repo), Some(rev)) = (m.hf_repo_id.as_deref(), m.hf_revision.as_deref()) {
-                let map = fetch_hf_official_sha256_map(repo, rev, &config.network_mode).await;
+                let map = fetch_hf_official_sha256_map_for_kind(
+                    repo,
+                    rev,
+                    m.is_dataset(),
+                    &config.network_mode,
+                )
+                .await;
                 apply_official_sha256_map(&mut m, &map);
             }
 

@@ -6,7 +6,13 @@ export interface TransferItem {
   id: string;
   name: string;
   repoId: string;
-  cacheFormat: "Hugging Face" | "MLX" | "Ollama" | "LM Studio" | "Local Weights";
+  cacheFormat:
+    | "Hugging Face"
+    | "Hugging Face Dataset"
+    | "MLX"
+    | "Ollama"
+    | "LM Studio"
+    | "Local Weights";
   license: string;
   autoSeedEligible: boolean;
   verified: boolean;

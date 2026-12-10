@@ -53,13 +53,35 @@ pub fn default_hf_hub_cache_dir() -> PathBuf {
     )
 }
 
-/// Atomically installs verified staged files into the real Hugging Face Hub cache layout:
+/// Atomically installs verified staged files into the real Hugging Face Hub model cache layout:
 /// `<hub_dir>/models--<org>--<repo>/{blobs/<digest>, snapshots/<revision>/<relpath>, refs/main}`.
 ///
 /// Existing tools (`huggingface_hub`, `transformers`, `mlx-lm`, `vllm`) immediately see the model
 /// with `local_files_only=True`.
 pub fn commit_to_huggingface_cache(
     hub_dir: &Path,
+    repo_id: &str,
+    revision: &str,
+    files: &[StagedFile],
+) -> Result<PathBuf, CacheWriteError> {
+    commit_to_hf_cache_kind(hub_dir, "models", repo_id, revision, files)
+}
+
+/// Atomically installs verified pure-data staged files into the real Hugging Face Hub dataset
+/// cache layout: `<hub_dir>/datasets--<org>--<repo>/{blobs, snapshots/<rev>, refs/main}`,
+/// enforcing non-executable `0o644` permissions on Unix.
+pub fn commit_to_huggingface_dataset_cache(
+    hub_dir: &Path,
+    repo_id: &str,
+    revision: &str,
+    files: &[StagedFile],
+) -> Result<PathBuf, CacheWriteError> {
+    commit_to_hf_cache_kind(hub_dir, "datasets", repo_id, revision, files)
+}
+
+fn commit_to_hf_cache_kind(
+    hub_dir: &Path,
+    kind_prefix: &str,
     repo_id: &str,
     revision: &str,
     files: &[StagedFile],
@@ -76,7 +98,7 @@ pub fn commit_to_huggingface_cache(
         return Err(CacheWriteError::InvalidRepoId(revision.to_owned()));
     }
 
-    let encoded_repo = format!("models--{}", repo_id.replace('/', "--"));
+    let encoded_repo = format!("{kind_prefix}--{}", repo_id.replace('/', "--"));
     let repo_dir = hub_dir.join(encoded_repo);
     let blobs_dir = repo_dir.join("blobs");
     let snap_dir = repo_dir.join("snapshots").join(revision);
@@ -103,6 +125,11 @@ pub fn commit_to_huggingface_cache(
         let blob_dest = blobs_dir.join(&blob_name);
         if !blob_dest.exists() {
             atomic_move_or_copy(&item.staged_path, &blob_dest)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&blob_dest, fs::Permissions::from_mode(0o644));
+            }
         }
 
         let link_path = snap_dir.join(&item.relative_path);
@@ -130,7 +157,7 @@ pub fn commit_to_huggingface_cache(
     fs::write(&ref_tmp, format!("{revision}\n"))?;
     fs::rename(&ref_tmp, &ref_final)?;
 
-    info!(repo = %repo_id, revision = %revision, files = files.len(), "installed verified model into native Hugging Face cache");
+    info!(kind = kind_prefix, repo = %repo_id, revision = %revision, files = files.len(), "installed verified asset into native Hugging Face cache");
     Ok(snap_dir)
 }
 
@@ -446,6 +473,47 @@ mod tests {
                     "fuzz candidate {candidate:?} bypassed validation"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn commits_hf_dataset_cache_non_executable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = tmp.path().join("hub");
+        let staged = tmp.path().join("train.parquet");
+        fs::write(&staged, b"PAR1payloadPAR1").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&staged, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let snap = commit_to_huggingface_dataset_cache(
+            &hub,
+            "open/tiny-ds",
+            "abc123",
+            &[StagedFile {
+                relative_path: String::from("data/train.parquet"),
+                staged_path: staged,
+                expected_sha256: None,
+                is_lfs: true,
+            }],
+        )
+        .unwrap();
+
+        assert!(snap.starts_with(hub.join("datasets--open--tiny-ds")));
+        let committed = snap.join("data/train.parquet");
+        assert_eq!(fs::read(&committed).unwrap(), b"PAR1payloadPAR1");
+        assert_eq!(
+            fs::read_to_string(hub.join("datasets--open--tiny-ds/refs/main")).unwrap(),
+            "abc123\n"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&committed).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o644, "dataset blobs must never be executable");
         }
     }
 }

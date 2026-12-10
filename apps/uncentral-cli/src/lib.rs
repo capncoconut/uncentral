@@ -12,7 +12,8 @@ use uncentral_agent::install::{
 use uncentral_agent::mcp::serve_stdio;
 use uncentral_agent::planner::{
     AchieveRequest, AgentSession, CatalogQuerySpec, ConfigureSpec, GoalKind, ModelEnsureSpec,
-    ProfileParam, ScanSpec, StrengthParam, download_to_real_hf_cache,
+    ProfileParam, ScanSpec, StrengthParam, download_magnet_to_hf_cache,
+    download_to_real_hf_cache_for_kind,
 };
 use uncentral_agent::{AGENT_ONBOARDING_PROMPT, CARDS_COMPACT, redact_home_path};
 use uncentral_core::format_bytes_human;
@@ -140,9 +141,9 @@ enum Commands {
     },
     /// Show current adaptive status, anonymous local identity fingerprint, points, and badges.
     Status,
-    /// Ensure a model exists locally (instant cache hit if present; otherwise BEP-19 HF web-seed install).
+    /// Ensure a model or pure-data dataset exists locally (instant cache hit, BEP-19 HF, or P2P fallback).
     Ensure {
-        /// Hugging Face repository ID (e.g. `Qwen/Qwen2.5-Coder-7B-Instruct`).
+        /// Hugging Face repository ID (e.g. `Qwen/Qwen2.5-Coder-7B-Instruct` or dataset repo).
         repo_id: String,
         /// Git revision / branch / commit hash.
         #[arg(long, default_value = "main")]
@@ -156,6 +157,15 @@ enum Commands {
         /// Torrent layout profile (`auto`, `compat`, or `fast`).
         #[arg(long, value_enum, default_value_t = CliProfile::Auto)]
         profile: CliProfile,
+        /// Treat `repo_id` as a Hugging Face pure-data dataset (enforces Parquet/Arrow/JSONL/WebDataset anti-malware checks).
+        #[arg(long)]
+        dataset: bool,
+        /// Optional magnet URI to fetch directly from BitTorrent swarm peers with zero HF contact.
+        #[arg(long)]
+        magnet: Option<String>,
+        /// Optional explicit swarm peer address (`ip:port`), repeatable.
+        #[arg(long)]
+        peer: Vec<String>,
         /// Dry-run without downloading or mutating caches.
         #[arg(long)]
         plan_only: bool,
@@ -165,13 +175,33 @@ enum Commands {
         /// Hugging Face repository ID (e.g. `scarletdeath/VWSD-RNGoddess-0.2B`).
         repo_id: String,
     },
-    /// Download a verified model directly into the real Hugging Face cache using BEP-19 web seeds.
+    /// Download a verified model or pure-data dataset directly into the real Hugging Face cache.
     Download {
         /// Hugging Face repository ID (e.g. `Qwen/Qwen2.5-0.5B-Instruct`).
         repo_id: String,
         /// Git revision / branch / commit hash.
         #[arg(long, default_value = "main")]
         rev: String,
+        /// Download as a verified pure-data dataset into `datasets--<org>--<repo>`.
+        #[arg(long)]
+        dataset: bool,
+    },
+    /// Download a model or pure-data dataset directly from a BitTorrent magnet URI (100% HF-independent).
+    DownloadMagnet {
+        /// Magnet URI (`magnet:?xt=urn:btih:...` and/or `xt=urn:btmh:1220...`).
+        magnet: String,
+        /// Target Hugging Face `org/repo` cache slot (e.g. `Qwen/Qwen2.5-7B-Instruct`).
+        #[arg(long)]
+        repo_id: String,
+        /// Target revision directory inside snapshots (defaults to `main`).
+        #[arg(long, default_value = "main")]
+        rev: String,
+        /// Treat torrent as a pure-data dataset (enforces pre-download & magic-byte anti-malware guard).
+        #[arg(long)]
+        dataset: bool,
+        /// Optional explicit peer address (`ip:port`), repeatable (supplements DHT + LAN LSD).
+        #[arg(long)]
+        peer: Vec<String>,
     },
     /// Query decentralized Nostr relays for signed NIP-94 (kind 1063) open-weight model listings.
     Catalog {
@@ -453,6 +483,9 @@ async fn run_async_command(cli: Cli) -> Result<()> {
             verify,
             online,
             profile,
+            dataset,
+            magnet,
+            peer,
             plan_only,
         } => {
             let req = AchieveRequest {
@@ -463,6 +496,9 @@ async fn run_async_command(cli: Cli) -> Result<()> {
                     verify,
                     online,
                     profile: profile.into(),
+                    dataset,
+                    magnet,
+                    peers: peer,
                     extra_dirs: Vec::new(),
                 }),
                 plan_only,
@@ -506,9 +542,14 @@ async fn run_async_command(cli: Cli) -> Result<()> {
                 println!("Not listed on pirateface.co: {repo_id}");
             }
         }
-        Commands::Download { repo_id, rev } => {
+        Commands::Download {
+            repo_id,
+            rev,
+            dataset,
+        } => {
             let config = store.load_config()?;
-            let snap = download_to_real_hf_cache(&repo_id, &rev, &paths, &config).await?;
+            let snap = download_to_real_hf_cache_for_kind(&repo_id, &rev, dataset, &paths, &config)
+                .await?;
             if cli.json {
                 println!(
                     "{}",
@@ -516,12 +557,48 @@ async fn run_async_command(cli: Cli) -> Result<()> {
                         "ok": true,
                         "repo_id": repo_id,
                         "rev": rev,
+                        "dataset": dataset,
                         "snapshot_path": redact_home_path(&snap)
                     }))?
                 );
             } else {
                 println!(
                     "Verified and installed {repo_id}@{rev} directly into native HF cache: {}",
+                    redact_home_path(&snap)
+                );
+            }
+        }
+        Commands::DownloadMagnet {
+            magnet,
+            repo_id,
+            rev,
+            dataset,
+            peer,
+        } => {
+            let config = store.load_config()?;
+            let peers: Vec<std::net::SocketAddr> = peer
+                .iter()
+                .filter_map(|p| p.parse::<std::net::SocketAddr>().ok())
+                .collect();
+            let snap = download_magnet_to_hf_cache(
+                &magnet, &repo_id, &rev, dataset, &peers, None, &paths, &config,
+            )
+            .await?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": true,
+                        "repo_id": repo_id,
+                        "rev": rev,
+                        "dataset": dataset,
+                        "source": "p2p_bittorrent_swarm",
+                        "snapshot_path": redact_home_path(&snap)
+                    }))?
+                );
+            } else {
+                println!(
+                    "Downloaded & verified {repo_id}@{rev} via pure P2P BitTorrent into native HF cache: {}",
                     redact_home_path(&snap)
                 );
             }

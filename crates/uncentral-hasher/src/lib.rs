@@ -83,7 +83,10 @@ impl TorrentProfile {
     /// Uncentral joins existing Pirate Face swarms automatically, and `UncentralFast` for local
     /// non-HF ecosystems (Ollama, MLX, LM Studio, loose GGUF/safetensors).
     pub const fn default_for_model(model: &DetectedModel) -> Self {
-        if matches!(model.ecosystem, ModelEcosystem::HuggingFace) || model.hf_repo_id.is_some() {
+        if matches!(model.ecosystem, ModelEcosystem::HuggingFace)
+            || (model.hf_repo_id.is_some()
+                && !matches!(model.ecosystem, ModelEcosystem::HuggingFaceDataset))
+        {
             Self::PirateFaceCompat
         } else {
             Self::UncentralFast
@@ -190,6 +193,12 @@ pub fn hash_and_verify_model(
     store: Option<&EncryptedStore>,
     concurrency: HashConcurrency,
 ) -> Result<(), HasherError> {
+    // Preserve fail-closed safety rejections (e.g., unsafe dataset script/malware detection).
+    if model.verification.is_corrupted() {
+        model.seeding_enabled = false;
+        return Ok(());
+    }
+
     // 1. Reuse cached hashes for unchanged (path, size, mtime_ns)
     let mut indices_to_hash = Vec::new();
     for (idx, file) in model.files.iter_mut().enumerate() {
@@ -328,12 +337,23 @@ struct HfLfsPointer {
     oid: String,
 }
 
-/// Fetches official Hugging Face LFS SHA-256 digests for `repo_id@revision` (no account needed).
+/// Fetches official Hugging Face LFS SHA-256 digests for a model `repo_id@revision`.
 /// Fails CLOSED in Stealth mode if no valid `socks5h://` proxy is configured (never leaks direct
 /// clearnet HTTPS or local ISP DNS queries). Returns an empty map gracefully when offline.
 pub async fn fetch_hf_official_sha256_map(
     repo_id: &str,
     revision: &str,
+    network_mode: &NetworkMode,
+) -> HashMap<String, String> {
+    fetch_hf_official_sha256_map_for_kind(repo_id, revision, false, network_mode).await
+}
+
+/// Fetches official Hugging Face LFS SHA-256 digests for either a model (`is_dataset = false`)
+/// or dataset (`is_dataset = true`). Fails CLOSED in Stealth mode.
+pub async fn fetch_hf_official_sha256_map_for_kind(
+    repo_id: &str,
+    revision: &str,
+    is_dataset: bool,
     network_mode: &NetworkMode,
 ) -> HashMap<String, String> {
     let mut builder = reqwest::Client::builder()
@@ -368,7 +388,10 @@ pub async fn fetch_hf_official_sha256_map(
         return HashMap::new();
     };
 
-    let url = format!("https://huggingface.co/api/models/{repo_id}/tree/{revision}?recursive=true");
+    let kind_segment = if is_dataset { "datasets" } else { "models" };
+    let url = format!(
+        "https://huggingface.co/api/{kind_segment}/{repo_id}/tree/{revision}?recursive=true"
+    );
     let resp = match client.get(&url).send().await {
         Ok(r) if r.status().is_success() => r,
         Ok(r) => {
@@ -622,6 +645,14 @@ pub fn synthesize_hybrid_torrent_with_options(
         torrent_bytes,
         magnet_uri,
     })
+}
+
+/// Extracts the exact canonical bencoded `info` dictionary bytes from a `.torrent` file
+/// for BEP-9 `ut_metadata` serving and cryptographic infohash verification.
+pub fn extract_raw_info_bytes(torrent_bytes: &[u8]) -> Option<Vec<u8>> {
+    let root = BencodeValue::decode(torrent_bytes).ok()?;
+    let info = root.as_dict()?.get(b"info".as_slice())?;
+    Some(info.encode())
 }
 
 /// Parses both v1 and v2 infohashes directly from raw `.torrent` bytes.

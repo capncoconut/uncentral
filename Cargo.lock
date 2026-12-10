@@ -5184,6 +5184,7 @@ dependencies = [
 name = "uncentral-discovery"
 version = "0.1.1"
 dependencies = [
+ "blake3",
  "chrono",
  "futures-util",
  "hex",
@@ -5193,13 +5194,17 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "sha1",
  "sha2",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tokio-socks",
  "tokio-tungstenite",
  "tracing",
  "uncentral-core",
+ "uncentral-hasher",
+ "uncentral-scanner",
  "url",
  "zeroize",
 ]
@@ -5325,6 +5330,7 @@ dependencies = [
  "tracing-subscriber",
  "uncentral-core",
  "uncentral-crypto",
+ "uncentral-discovery",
  "uncentral-hasher",
  "uncentral-ipc",
  "uncentral-libtorrent-sys",

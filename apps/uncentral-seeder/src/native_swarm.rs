@@ -6,7 +6,7 @@
 //! - BEP-19 Hugging Face HTTP Web-Seed streaming downloader (SOCKS5-aware in Stealth mode)
 //! - Adaptive upload bandwidth rate limiting
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -36,10 +36,18 @@ const MAX_BLOCK_REQUEST_BYTES: usize = 64 * 1024;
 const PEER_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const PEER_IDLE_READ_TIMEOUT: Duration = Duration::from_secs(120);
 const PEER_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+const UT_METADATA_PIECE_SIZE: usize = 16 * 1024;
+const LOCAL_UT_METADATA_ID: u8 = 1;
+
+#[derive(Debug, Clone)]
+enum SliceSource {
+    File(PathBuf),
+    ZeroPad,
+}
 
 #[derive(Debug, Clone)]
 struct MappedSlice {
-    disk_path: PathBuf,
+    source: SliceSource,
     length: u64,
 }
 
@@ -50,6 +58,7 @@ struct ActiveSeed {
     piece_length: u64,
     total_length: u64,
     slices: Vec<MappedSlice>,
+    info_bytes: Vec<u8>,
     super_seeding: bool,
     uploaded_bytes: AtomicU64,
     connected_peers: AtomicU64,
@@ -89,9 +98,16 @@ impl ActiveSeed {
                 let avail = (slice_end - req_pos) as usize;
                 let to_read = avail.min(len - filled);
 
-                let mut f = File::open(&slice.disk_path).ok()?;
-                f.seek(SeekFrom::Start(offset_in_file)).ok()?;
-                f.read_exact(&mut out[filled..filled + to_read]).ok()?;
+                match &slice.source {
+                    SliceSource::File(disk_path) => {
+                        let mut f = File::open(disk_path).ok()?;
+                        f.seek(SeekFrom::Start(offset_in_file)).ok()?;
+                        f.read_exact(&mut out[filled..filled + to_read]).ok()?;
+                    }
+                    SliceSource::ZeroPad => {
+                        // `out` is already zero-initialized for synthetic BEP-47 padding regions
+                    }
+                }
                 filled += to_read;
                 if filled == len {
                     break;
@@ -396,18 +412,9 @@ impl TorrentEngine for NativeSwarmEngine {
 
     fn add_seed(&self, spec: SeedSpec) -> Result<(), TorrentEngineError> {
         let piece_length = extract_piece_length(&spec.torrent_bytes).unwrap_or(4 * 1024 * 1024);
-        let mut slices = Vec::with_capacity(spec.file_paths.len());
-        let mut total_length = 0u64;
-
-        for (_rel, disk_path) in &spec.file_paths {
-            let meta = std::fs::metadata(disk_path)?;
-            let len = meta.len();
-            total_length = total_length.saturating_add(len);
-            slices.push(MappedSlice {
-                disk_path: disk_path.clone(),
-                length: len,
-            });
-        }
+        let info_bytes =
+            uncentral_hasher::extract_raw_info_bytes(&spec.torrent_bytes).unwrap_or_default();
+        let (slices, total_length) = build_aligned_slices(&spec.torrent_bytes, &spec.file_paths)?;
 
         let seed = Arc::new(ActiveSeed {
             model_id: spec.model_id.clone(),
@@ -415,6 +422,7 @@ impl TorrentEngine for NativeSwarmEngine {
             piece_length,
             total_length,
             slices,
+            info_bytes,
             super_seeding: spec.super_seeding,
             uploaded_bytes: AtomicU64::new(0),
             connected_peers: AtomicU64::new(0),
@@ -553,6 +561,33 @@ async fn handle_peer_connection(
             std::io::Error::new(std::io::ErrorKind::TimedOut, "handshake write timeout")
         })??;
 
+    // 2b. If peer advertises BEP-10 extensions and we have `info_bytes`, announce `ut_metadata`
+    let peer_supports_bep10 = (hs[25] & 0x10) != 0;
+    if peer_supports_bep10 && !seed.info_bytes.is_empty() {
+        let mut m = BTreeMap::new();
+        m.insert(
+            b"ut_metadata".to_vec(),
+            BencodeValue::Int(i64::from(LOCAL_UT_METADATA_ID)),
+        );
+        let mut ext_hs = BTreeMap::new();
+        ext_hs.insert(b"m".to_vec(), BencodeValue::Dict(m));
+        ext_hs.insert(
+            b"metadata_size".to_vec(),
+            BencodeValue::Int(seed.info_bytes.len() as i64),
+        );
+        let encoded = BencodeValue::Dict(ext_hs).encode();
+        let frame_len = (2 + encoded.len()) as u32;
+        tokio::time::timeout(PEER_WRITE_TIMEOUT, async {
+            stream.write_all(&frame_len.to_be_bytes()).await?;
+            stream.write_all(&[20u8, 0u8]).await?;
+            stream.write_all(&encoded).await
+        })
+        .await
+        .map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "ext handshake write timeout")
+        })??;
+    }
+
     // 3. Advertise pieces: BEP-16 super-seeding reveals one rare piece at a time; otherwise full bitfield
     let piece_count = seed.piece_count();
     if seed.super_seeding && budget.super_seed_rare && piece_count > 0 {
@@ -586,9 +621,10 @@ async fn handle_peer_connection(
         })??;
     }
 
-    // 4. Serve peer wire messages with adaptive upload rate limiting and bounded timeouts
+    // 4. Serve peer wire messages (BEP-3 + BEP-9 ut_metadata) with adaptive upload rate limiting
     let mut window_start = Instant::now();
     let mut window_bytes = 0u64;
+    let mut peer_ut_metadata_id: u8 = LOCAL_UT_METADATA_ID;
 
     loop {
         if state.stealth_active.load(Ordering::Acquire) {
@@ -614,6 +650,70 @@ async fn handle_peer_connection(
             })??;
 
         match payload.as_slice() {
+            // BEP-10 extended handshake: capture peer's `ut_metadata` extension message ID
+            [20, 0, rest @ ..] => {
+                if let Ok(val) = BencodeValue::decode(rest)
+                    && let Some(id) = val
+                        .as_dict()
+                        .and_then(|d| d.get(b"m".as_slice()))
+                        .and_then(BencodeValue::as_dict)
+                        .and_then(|m| m.get(b"ut_metadata".as_slice()))
+                        .and_then(BencodeValue::as_int)
+                        .and_then(|n| u8::try_from(n).ok())
+                        .filter(|&n| n > 0)
+                {
+                    peer_ut_metadata_id = id;
+                }
+            }
+            // BEP-9 `ut_metadata` request (msg_type == 0) -> serve 16 KiB slice of `info_bytes`
+            [20, ext_id, rest @ ..] if *ext_id == LOCAL_UT_METADATA_ID => {
+                if let Ok(val) = BencodeValue::decode(rest)
+                    && let Some(d) = val.as_dict()
+                    && d.get(b"msg_type".as_slice()).and_then(BencodeValue::as_int) == Some(0)
+                    && let Some(piece_idx) = d
+                        .get(b"piece".as_slice())
+                        .and_then(BencodeValue::as_int)
+                        .and_then(|n| usize::try_from(n).ok())
+                {
+                    let total_size = seed.info_bytes.len();
+                    let start = piece_idx.saturating_mul(UT_METADATA_PIECE_SIZE);
+                    if start < total_size {
+                        let end = (start + UT_METADATA_PIECE_SIZE).min(total_size);
+                        let slice = &seed.info_bytes[start..end];
+                        let mut hdr = BTreeMap::new();
+                        hdr.insert(b"msg_type".to_vec(), BencodeValue::Int(1)); // data
+                        hdr.insert(b"piece".to_vec(), BencodeValue::Int(piece_idx as i64));
+                        hdr.insert(b"total_size".to_vec(), BencodeValue::Int(total_size as i64));
+                        let hdr_bytes = BencodeValue::Dict(hdr).encode();
+                        let frame_len = (2 + hdr_bytes.len() + slice.len()) as u32;
+                        tokio::time::timeout(PEER_WRITE_TIMEOUT, async {
+                            stream.write_all(&frame_len.to_be_bytes()).await?;
+                            stream.write_all(&[20u8, peer_ut_metadata_id]).await?;
+                            stream.write_all(&hdr_bytes).await?;
+                            stream.write_all(slice).await
+                        })
+                        .await
+                        .map_err(|_| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "ut_metadata write timeout",
+                            )
+                        })??;
+                    } else {
+                        let mut rej = BTreeMap::new();
+                        rej.insert(b"msg_type".to_vec(), BencodeValue::Int(2)); // reject
+                        rej.insert(b"piece".to_vec(), BencodeValue::Int(piece_idx as i64));
+                        let rej_bytes = BencodeValue::Dict(rej).encode();
+                        let frame_len = (2 + rej_bytes.len()) as u32;
+                        let _ = tokio::time::timeout(PEER_WRITE_TIMEOUT, async {
+                            stream.write_all(&frame_len.to_be_bytes()).await?;
+                            stream.write_all(&[20u8, peer_ut_metadata_id]).await?;
+                            stream.write_all(&rej_bytes).await
+                        })
+                        .await;
+                    }
+                }
+            }
             // Interested -> Unchoke
             [2, ..] => {
                 let unchoke = [0u8, 0, 0, 1, 1];
@@ -822,6 +922,96 @@ fn generate_peer_id(anonymous: bool) -> [u8; 20] {
     id
 }
 
+fn build_aligned_slices(
+    torrent_bytes: &[u8],
+    file_paths: &[(String, PathBuf)],
+) -> Result<(Vec<MappedSlice>, u64), TorrentEngineError> {
+    let by_rel: HashMap<&str, &PathBuf> = file_paths
+        .iter()
+        .map(|(rel, p)| (rel.as_str(), p))
+        .collect();
+
+    if let Ok(root) = BencodeValue::decode(torrent_bytes)
+        && let Some(info) = root
+            .as_dict()
+            .and_then(|d| d.get(b"info".as_slice()))
+            .and_then(BencodeValue::as_dict)
+        && let Some(files_list) = info
+            .get(b"files".as_slice())
+            .and_then(BencodeValue::as_list)
+    {
+        let mut slices = Vec::with_capacity(files_list.len());
+        let mut total_length = 0u64;
+        let mut all_resolved = true;
+
+        for item in files_list {
+            let Some(fdict) = item.as_dict() else {
+                all_resolved = false;
+                break;
+            };
+            let Some(len) = fdict
+                .get(b"length".as_slice())
+                .and_then(BencodeValue::as_int)
+                .filter(|&n| n >= 0)
+            else {
+                all_resolved = false;
+                break;
+            };
+            let len = len as u64;
+            let Some(path_elems) = fdict
+                .get(b"path".as_slice())
+                .and_then(BencodeValue::as_list)
+            else {
+                all_resolved = false;
+                break;
+            };
+            let rel: String = path_elems
+                .iter()
+                .filter_map(|v| v.as_bytes().and_then(|b| std::str::from_utf8(b).ok()))
+                .collect::<Vec<_>>()
+                .join("/");
+            let is_pad = fdict
+                .get(b"attr".as_slice())
+                .and_then(BencodeValue::as_bytes)
+                .is_some_and(|a| a.contains(&b'p'))
+                || rel.starts_with(".pad/");
+            if is_pad {
+                slices.push(MappedSlice {
+                    source: SliceSource::ZeroPad,
+                    length: len,
+                });
+                total_length = total_length.saturating_add(len);
+            } else if let Some(disk_path) = by_rel.get(rel.as_str()) {
+                slices.push(MappedSlice {
+                    source: SliceSource::File((*disk_path).clone()),
+                    length: len,
+                });
+                total_length = total_length.saturating_add(len);
+            } else {
+                all_resolved = false;
+                break;
+            }
+        }
+
+        if all_resolved && !slices.is_empty() {
+            return Ok((slices, total_length));
+        }
+    }
+
+    let mut slices = Vec::with_capacity(file_paths.len());
+    let mut total_length = 0u64;
+    for (_rel, disk_path) in file_paths {
+        let meta = std::fs::metadata(disk_path)?;
+        let len = meta.len();
+        total_length = total_length.saturating_add(len);
+        slices.push(MappedSlice {
+            source: SliceSource::File(disk_path.clone()),
+            length: len,
+        });
+    }
+    Ok((slices, total_length))
+}
+
 fn extract_piece_length(torrent_bytes: &[u8]) -> Option<u64> {
     let root = BencodeValue::decode(torrent_bytes).ok()?;
     let pl = root
@@ -996,6 +1186,103 @@ mod tests {
         assert!(
             matches!(res, Ok(Err(_))),
             "stealth-booted seeder must drop direct clearnet inbound connections from t=0"
+        );
+    }
+
+    #[tokio::test]
+    async fn end_to_end_hf_offline_magnet_ut_metadata_and_multifile_dataset_download() {
+        // Simulates Hugging Face being 100% offline: peer B has ONLY the infohash + peer A's
+        // address (no .torrent file, no HF API). Peer B fetches `info` via BEP-9 `ut_metadata`,
+        // verifies SHA-1/SHA-256, checks dataset anti-malware rules, downloads all pieces across
+        // BEP-47 padded multi-file boundaries, and verifies every file byte-for-byte.
+        let seed_dir = tempfile::tempdir().unwrap();
+        let pq_path = seed_dir.path().join("train-00000.parquet");
+        let jl_path = seed_dir.path().join("eval.jsonl");
+        let mut pq_bytes = Vec::from(&b"PAR1"[..]);
+        pq_bytes.extend(vec![0x42u8; 70_000]);
+        pq_bytes.extend_from_slice(b"PAR1");
+        let jl_bytes = b"{\"text\":\"decentralized open data survives hf outages\"}\n".repeat(400);
+        std::fs::write(&pq_path, &pq_bytes).unwrap();
+        std::fs::write(&jl_path, &jl_bytes).unwrap();
+
+        let dataset = DetectedModel {
+            id: String::from("hf-dataset:open/tiny-corpus@rev1"),
+            display_name: String::from("dataset:open/tiny-corpus"),
+            hf_repo_id: Some(String::from("open/tiny-corpus")),
+            hf_revision: Some(String::from("rev1")),
+            architecture: Some(String::from("dataset")),
+            ecosystem: ModelEcosystem::HuggingFaceDataset,
+            root_path: seed_dir.path().to_path_buf(),
+            files: vec![
+                ModelFile {
+                    relative_path: String::from("train-00000.parquet"),
+                    disk_path: pq_path.clone(),
+                    size_bytes: pq_bytes.len() as u64,
+                    mtime_ns: 1,
+                    official_sha256: None,
+                    blake3_hex: None,
+                    computed_sha256: None,
+                },
+                ModelFile {
+                    relative_path: String::from("eval.jsonl"),
+                    disk_path: jl_path.clone(),
+                    size_bytes: jl_bytes.len() as u64,
+                    mtime_ns: 1,
+                    official_sha256: None,
+                    blake3_hex: None,
+                    computed_sha256: None,
+                },
+            ],
+            total_bytes: (pq_bytes.len() + jl_bytes.len()) as u64,
+            license: LicensePolicy::AutoSeedPermissive {
+                spdx_id: String::from("CC-BY-4.0"),
+            },
+            verification: VerificationStatus::HashedLocalOnly { hashed_files: 2 },
+            infohash: None,
+            web_seed_url: None,
+            seeding_enabled: true,
+        };
+
+        let synth = synthesize_hybrid_torrent(&dataset, None).unwrap();
+        let seeder = NativeSwarmEngine::start(0, false).await.unwrap();
+        seeder
+            .add_seed(SeedSpec {
+                model_id: dataset.id.clone(),
+                infohash: synth.infohash,
+                torrent_bytes: synth.torrent_bytes,
+                file_paths: vec![
+                    (String::from("train-00000.parquet"), pq_path),
+                    (String::from("eval.jsonl"), jl_path),
+                ],
+                web_seed_url: None,
+                super_seeding: false,
+            })
+            .unwrap();
+
+        let peer_addr: SocketAddr = format!("127.0.0.1:{}", seeder.listen_port())
+            .parse()
+            .unwrap();
+        let dl_dir = tempfile::tempdir().unwrap();
+        let downloaded = uncentral_discovery::p2p::download_from_peers(
+            synth.infohash,
+            &[peer_addr],
+            None,
+            dl_dir.path(),
+            true,
+            &NetworkMode::Everyday,
+        )
+        .await
+        .expect("HF-offline magnet ut_metadata + BEP-3 download must succeed");
+
+        assert_eq!(downloaded.files.len(), 2);
+        assert_eq!(downloaded.peers_used, 1);
+        assert_eq!(
+            std::fs::read(dl_dir.path().join("train-00000.parquet")).unwrap(),
+            pq_bytes
+        );
+        assert_eq!(
+            std::fs::read(dl_dir.path().join("eval.jsonl")).unwrap(),
+            jl_bytes
         );
     }
 }

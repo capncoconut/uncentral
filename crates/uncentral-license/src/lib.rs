@@ -33,6 +33,8 @@ const PERMISSIVE_SPDX_ALLOWLIST: &[&str] = &[
     "BSL-1.0",
     "CDLA-Permissive-2.0",
     "CDLA-Permissive-1.0",
+    "ODC-By-1.0",
+    "PDDL-1.0",
 ];
 
 /// Classifies a raw license string (SPDX identifier, SPDX expression, or HF card alias).
@@ -163,6 +165,10 @@ fn normalize_common_alias(raw: &str) -> String {
         "isc" => String::from("ISC"),
         "unlicense" => String::from("Unlicense"),
         "mpl-2.0" => String::from("MPL-2.0"),
+        "odc-by" | "odc-by-1.0" => String::from("ODC-By-1.0"),
+        "pddl" | "pddl-1.0" => String::from("PDDL-1.0"),
+        "cdla-permissive-2.0" => String::from("CDLA-Permissive-2.0"),
+        "cdla-permissive-1.0" => String::from("CDLA-Permissive-1.0"),
         _ => raw.to_owned(),
     }
 }
