@@ -8,7 +8,7 @@
 import {
   Button,
   center,
-  createTransition,
+  createSpring,
   defaultTheme,
   Dialog,
   type Frame,
@@ -57,6 +57,7 @@ import {
   formatSpeed,
   type SeedingStrength,
 } from "./ipc.ts";
+import { SwarmSimulation } from "./physics.ts";
 
 export type TabId = "models" | "rescue" | "node" | "logs";
 
@@ -131,6 +132,7 @@ export interface UncentralTuiController {
   setLogs: (lines: string[]) => void;
   getTab: () => TabId;
   isPanicDialogOpen: () => boolean;
+  swarm: SwarmSimulation;
 }
 
 function seedHistoryFrom(bps: number): number[] {
@@ -144,6 +146,7 @@ function seedHistoryFrom(bps: number): number[] {
 
 export function createUncentralTui(options: UncentralTuiOptions): UncentralTuiController {
   const surface = new PixelSurface();
+  const swarm = new SwarmSimulation();
   let snapshot: DaemonSnapshot | null = options.initialSnapshot ?? null;
   let logLines: string[] = options.initialLogs ? [...options.initialLogs] : [];
   let activeTab: TabId = "models";
@@ -153,8 +156,22 @@ export function createUncentralTui(options: UncentralTuiOptions): UncentralTuiCo
   let statusNotice = snapshot ? "" : "Connecting to Uncentral daemon…";
   let uploadHistory: number[] = seedHistoryFrom(snapshot?.currentUploadBps ?? 0);
 
-  const smoothUpload = createTransition(snapshot?.currentUploadBps ?? 0, { duration: 450 });
-  const smoothPeers = createTransition(snapshot?.totalConnectedPeers ?? 0, { duration: 400 });
+  // Real damped harmonic oscillator springs for physical momentum
+  const smoothUpload = createSpring(snapshot?.currentUploadBps ?? 0, {
+    stiffness: 130,
+    damping: 18,
+  });
+  const smoothPeers = createSpring(snapshot?.totalConnectedPeers ?? 0, {
+    stiffness: 160,
+    damping: 20,
+  });
+  const curveEnergy = createSpring(
+    snapshot && snapshot.sharingEnabled && !snapshot.panicActive ? 1 : 0,
+    { stiffness: 115, damping: 16 },
+  );
+  const tabIndicatorX = createSpring(1, { stiffness: 280, damping: 24 });
+  const tabIndicatorW = createSpring(12, { stiffness: 280, damping: 24 });
+  const dialogScale = createSpring(0.7, { stiffness: 320, damping: 22 });
 
   const notifyRedraw = () => options.onRedraw?.();
 
@@ -164,10 +181,12 @@ export function createUncentralTui(options: UncentralTuiOptions): UncentralTuiCo
       uploadHistory = [...uploadHistory.slice(-47), next.currentUploadBps];
       smoothUpload.to(next.currentUploadBps);
       smoothPeers.to(next.totalConnectedPeers);
+      curveEnergy.to(next.sharingEnabled && !next.panicActive ? 1 : 0.08);
       if (!errorMsg && statusNotice.startsWith("Daemon offline")) {
         statusNotice = "";
       }
     } else if (errorMsg) {
+      curveEnergy.to(0);
       statusNotice = errorMsg;
     }
     notifyRedraw();
@@ -337,30 +356,92 @@ export function createUncentralTui(options: UncentralTuiOptions): UncentralTuiCo
   function view(frame: Frame) {
     const { columns, rows } = frame.rect;
     const pulse = frame.time * 2.4;
+    const dtSec = frame.delta > 0 ? frame.delta / 1000 : 1 / 30;
     const shownBps = Math.max(0, smoothUpload.update(frame));
     const shownPeers = Math.round(Math.max(0, smoothPeers.update(frame)));
+    const energy = Math.max(0, Math.min(1.15, curveEnergy.update(frame)));
     const meta = statusMeta();
-    const showTelemetryDeck = rows >= 22 && columns >= 74 && (activeTab === "models" || activeTab === "rescue");
 
-    // 1. Prepare pixel surface for cut-corner cards, glowing area curve, and 1px gradient bars
+    // Advance real 2D peer-constellation & ballistic packet physics every frame
+    swarm.step({
+      dtSec,
+      peerCount: snapshot?.totalConnectedPeers ?? 0,
+      uploadBps: snapshot?.currentUploadBps ?? 0,
+      maxUploadBps: snapshot?.maxUploadBps ?? 40_000_000,
+      stealthMode: snapshot?.stealthMode ?? false,
+      paused: !(snapshot?.sharingEnabled ?? false),
+      panicActive: snapshot?.panicActive ?? false,
+    });
+
+    const showTelemetryDeck =
+      rows >= 22 && columns >= 74 && (activeTab === "models" || activeTab === "rescue");
+    const showSwarmField = showTelemetryDeck && columns >= 98;
+
+    // Update spring-gliding tab indicator target based on rendered tab labels
+    const modelsCount = snapshot?.models.length ?? 0;
+    const rescueCount = snapshot?.endangeredOpenFace?.length ?? 0;
+    const tabItems = [
+      { value: "models", label: `1 Models (${modelsCount})` },
+      { value: "rescue", label: `2 Rescue (${rescueCount})` },
+      { value: "node", label: "3 Node" },
+      { value: "logs", label: "4 Logs" },
+    ];
+    let tabOffset = 1;
+    for (const item of tabItems) {
+      if (item.value === activeTab) {
+        tabIndicatorX.to(tabOffset);
+        tabIndicatorW.to(item.label.length);
+        break;
+      }
+      tabOffset += item.label.length + 2;
+    }
+    const indX = tabIndicatorX.update(frame);
+    const indW = tabIndicatorW.update(frame);
+
+    // 1. Prepare pixel surface for cut-corner cards, 2D swarm physics, glowing curve, and 1px bars
     surface.begin(columns, rows, GROUND);
 
-    const layoutSizes = showTelemetryDeck ? [1, 1, 6, 1, -1, 2] : [1, 1, -1, 2];
+    const layoutSizes = showTelemetryDeck ? [1, 2, 6, 1, -1, 2] : [1, 2, -1, 2];
     const parts = split(frame.rect, "rows", layoutSizes);
     const topBarRect = parts[0];
-    const tabBarRect = parts[1];
+    const tabRegionRect = parts[1];
+    const [tabBarRect, tabLineRect] = split(tabRegionRect, "rows", [1, 1]);
     const deckRect = showTelemetryDeck ? parts[2] : null;
     const bodyRect = showTelemetryDeck ? parts[4] : parts[2];
     const footerRect = showTelemetryDeck ? parts[5] : parts[3];
 
+    // Spring-gliding luminous underline directly beneath the active tab
+    surface.bar(
+      Math.max(0, Math.round(indX)),
+      tabLineRect.y * 2,
+      Math.max(2, Math.round(indW)),
+      1,
+      meta.colorNum,
+      GROUND,
+    );
+
     // Pre-draw pixel geometry onto `surface` BEFORE flushing once to cells
     let kpiCards: Rect[] = [];
+    let swarmCard: Rect | null = null;
     let chartCard: Rect | null = null;
-    let chartPlot: Rect | null = null;
 
     if (deckRect) {
-      const kpiWidth = Math.min(54, Math.max(36, Math.floor(deckRect.columns * 0.44)));
-      const [leftDeck, , rightDeck] = split(deckRect, "columns", [kpiWidth, 1, -1]);
+      let leftDeck: Rect;
+      let rightDeck: Rect;
+      if (showSwarmField) {
+        const kpiWidth = Math.min(48, Math.max(36, Math.floor(deckRect.columns * 0.4)));
+        const swarmWidth = Math.min(30, Math.max(22, Math.floor(deckRect.columns * 0.25)));
+        const [k, , sw, , ch] = split(deckRect, "columns", [kpiWidth, 1, swarmWidth, 1, -1]);
+        leftDeck = k;
+        swarmCard = sw;
+        rightDeck = ch;
+      } else {
+        const kpiWidth = Math.min(54, Math.max(36, Math.floor(deckRect.columns * 0.44)));
+        const [k, , ch] = split(deckRect, "columns", [kpiWidth, 1, -1]);
+        leftDeck = k;
+        rightDeck = ch;
+      }
+
       const [rowA, rowB] = split(leftDeck, "rows", [3, 3]);
       const [k0, , k1] = split(rowA, "columns", [-1, 1, -1]);
       const [k2, , k3] = split(rowB, "columns", [-1, 1, -1]);
@@ -371,7 +452,7 @@ export function createUncentralTui(options: UncentralTuiOptions): UncentralTuiCo
         surface.panel(card, PANEL);
       }
 
-      // Draw 1px luminous bars inside KPI cards
+      // Draw 1px luminous spring-driven bars inside KPI cards
       const cap = Math.max(1, snapshot?.maxUploadBps ?? 1);
       const capRatio = snapshot ? Math.min(1, shownBps / cap) : 0;
       surface.bar(k0.x + 2, (k0.y + 2) * 2 + 1, Math.max(2, k0.columns - 4), capRatio, meta.colorNum);
@@ -389,7 +470,7 @@ export function createUncentralTui(options: UncentralTuiOptions): UncentralTuiCo
       );
 
       const monthBytes = snapshot?.sharedBytesMonth ?? 0;
-      const monthGoal = 100_000_000_000; // 100 GB visual milestone ring
+      const monthGoal = 100_000_000_000;
       surface.bar(
         k2.x + 2,
         (k2.y + 2) * 2 + 1,
@@ -407,20 +488,34 @@ export function createUncentralTui(options: UncentralTuiOptions): UncentralTuiCo
         AMBER,
       );
 
-      // Right card: glowing throughput area curve (full vertical height below 1-row header)
+      // Middle card: 2D Force-Directed P2P Swarm Physics Canvas
+      if (swarmCard) {
+        surface.panel(swarmCard, PANEL);
+        const swarmPlot: Rect = {
+          x: swarmCard.x + 1,
+          y: swarmCard.y + 1,
+          columns: Math.max(6, swarmCard.columns - 2),
+          rows: Math.max(3, swarmCard.rows - 1),
+        };
+        swarm.draw(surface, swarmPlot, {
+          stealthMode: snapshot?.stealthMode ?? false,
+          paused: !(snapshot?.sharingEnabled ?? false),
+          panicActive: snapshot?.panicActive ?? false,
+          pulse,
+        });
+      }
+
+      // Right card: glowing throughput area curve scaled by spring `energy`
       surface.panel(chartCard, PANEL);
-      chartPlot = {
+      const chartPlot: Rect = {
         x: chartCard.x + 2,
         y: chartCard.y + 1,
         columns: Math.max(4, chartCard.columns - 4),
         rows: Math.max(2, chartCard.rows - 2),
       };
-      const peakBps = Math.max(
-        1_000_000,
-        snapshot?.maxUploadBps ?? 0,
-        ...uploadHistory,
-      );
-      surface.areaCurve(chartPlot, uploadHistory, peakBps, meta.colorNum, pulse);
+      const peakBps = Math.max(1_000_000, snapshot?.maxUploadBps ?? 0, ...uploadHistory);
+      const scaledSamples = uploadHistory.map((v) => v * energy);
+      surface.areaCurve(chartPlot, scaledSamples, peakBps, meta.colorNum, pulse);
     }
 
     // Main body card background (chamfered dark panel)
@@ -435,14 +530,6 @@ export function createUncentralTui(options: UncentralTuiOptions): UncentralTuiCo
     drawTopBar(frame, topBarRect, meta, pulse);
 
     // 3. Tab strip
-    const modelsCount = snapshot?.models.length ?? 0;
-    const rescueCount = snapshot?.endangeredOpenFace?.length ?? 0;
-    const tabItems = [
-      { value: "models", label: `1 Models (${modelsCount})` },
-      { value: "rescue", label: `2 Rescue (${rescueCount})` },
-      { value: "node", label: "3 Node" },
-      { value: "logs", label: "4 Logs" },
-    ];
     Tabs.Root(
       frame,
       {
@@ -461,9 +548,25 @@ export function createUncentralTui(options: UncentralTuiOptions): UncentralTuiCo
       },
     );
 
-    // 4. Overlay crisp typography on KPI cards + Glowing Throughput Chart
+    // 4. Overlay crisp typography on KPI cards + Swarm Field + Glowing Throughput Chart
     if (deckRect && kpiCards.length === 4 && chartCard) {
       drawKpiLabels(frame, kpiCards, meta, shownBps, shownPeers);
+      if (swarmCard) {
+        const label = snapshot?.stealthMode ? "ONION RING" : "SWARM FIELD";
+        const right = `${swarm.packets.length} pkt`;
+        const w = Math.max(1, swarmCard.columns - 4);
+        text(frame, swarmCard.x + 2, swarmCard.y, label, {
+          fg: C_FAINT,
+          bg: C_PANEL,
+          bold: true,
+        });
+        if (w > label.length + right.length + 1) {
+          text(frame, swarmCard.x + 2 + w - right.length, swarmCard.y, right, {
+            fg: snapshot?.stealthMode ? C_BLUE : C_TEAL,
+            bg: C_PANEL,
+          });
+        }
+      }
       drawChartLabels(frame, chartCard, meta);
     }
 
@@ -487,9 +590,11 @@ export function createUncentralTui(options: UncentralTuiOptions): UncentralTuiCo
     // 6. Footer notice + raised keycap pills
     drawFooter(frame, footerRect);
 
-    // 7. Panic confirmation Dialog overlay
+    // 7. Panic confirmation Dialog overlay with spring pop-in
     if (panicDialogOpen) {
-      const dialogWidth = Math.min(Math.max(46, columns - 8), 64);
+      const scale = Math.max(0.75, Math.min(1.04, dialogScale.update(frame)));
+      const targetW = Math.min(Math.max(46, columns - 8), 64);
+      const dialogWidth = Math.max(44, Math.min(columns - 2, Math.round(targetW * scale)));
       const dialogHeight = Math.min(9, Math.max(7, rows - 4));
       const dialogRect = center(frame.rect, dialogWidth, dialogHeight);
       Dialog.Root(
@@ -615,7 +720,7 @@ export function createUncentralTui(options: UncentralTuiOptions): UncentralTuiCo
       {
         title: "UPLOAD",
         value: formatSpeed(shownBps),
-        sub: snapshot ? `cap ${formatSpeed(snapshot.maxUploadBps)}` : "offline",
+        sub: snapshot ? `/${formatSpeed(snapshot.maxUploadBps)}` : "offline",
         accent: meta.colorHex,
       },
       {
@@ -949,6 +1054,8 @@ export function createUncentralTui(options: UncentralTuiOptions): UncentralTuiCo
         theme: { primary: { fg: C_RED, bold: true } },
         onPress: () => {
           panicDialogOpen = true;
+          dialogScale.set(0.72);
+          dialogScale.to(1);
         },
       },
       (root) => Button.Content(root, panicRect),
@@ -1003,6 +1110,7 @@ export function createUncentralTui(options: UncentralTuiOptions): UncentralTuiCo
       ["s", "strength"],
       ["t", "stealth"],
       ["r", "rescan"],
+      ["g", "pulse"],
       ["!", "panic"],
       ["q", "quit"],
     ];
@@ -1068,11 +1176,19 @@ export function createUncentralTui(options: UncentralTuiOptions): UncentralTuiCo
       return true;
     }
     if (matchesShortcut(key, "r")) {
+      swarm.triggerImpulse(0.7, TEAL);
       dispatch({ cmd: "rescan_now" }, "Triggering rescan…");
+      return true;
+    }
+    if (matchesShortcut(key, "g")) {
+      swarm.triggerImpulse(0.85, snapshot?.stealthMode ? BLUE : GREEN);
+      statusNotice = "Dispatched swarm discovery pulse";
       return true;
     }
     if (key.text === "!") {
       panicDialogOpen = true;
+      dialogScale.set(0.72);
+      dialogScale.to(1);
       return true;
     }
     return false;
@@ -1085,5 +1201,6 @@ export function createUncentralTui(options: UncentralTuiOptions): UncentralTuiCo
     setLogs,
     getTab: () => activeTab,
     isPanicDialogOpen: () => panicDialogOpen,
+    swarm,
   };
 }

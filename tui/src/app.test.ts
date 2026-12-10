@@ -296,4 +296,43 @@ describe("uncentral-tui", () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test("2D swarm physics spawns peer constellation, emits ballistic packets, and blasts Panic shockwave", () => {
+    const snap = sampleSnapshot();
+    const tui = createUncentralTui({
+      transport: { async send() { return { status: "ack", message: "ok", snapshot: snap }; } },
+      initialSnapshot: snap,
+    });
+    const app = createTestApp({
+      columns: 120,
+      rows: 28,
+      fps: 30,
+      view: tui.view,
+      keys: tui.keys,
+    });
+
+    // Advance 15 frames (~0.5s) so peers orbit outward and emit ballistic data pieces
+    for (let i = 0; i < 15; i++) {
+      app.advance(33);
+    }
+    expect(tui.swarm.peers).toHaveLength(snap.totalConnectedPeers);
+    expect(tui.swarm.packets.length).toBeGreaterThan(0);
+    expect(app.screen().join("\n")).toContain("SWARM FIELD");
+
+    // Manual 'g' impulse triggers radial shockwave
+    app.press("g");
+    expect(tui.swarm.shockwaveEnergy).toBeGreaterThan(0.5);
+
+    // Stealth mode switches constellation label to ONION RING
+    tui.setSnapshot({ ...snap, stealthMode: true });
+    app.advance(33);
+    expect(app.screen().join("\n")).toContain("ONION RING");
+
+    // Panic mode fires shockwave and scatters/clears all active peers & packets
+    tui.setSnapshot({ ...snap, panicActive: true, sharingEnabled: false, totalConnectedPeers: 0 });
+    app.advance(33);
+    expect(tui.swarm.peers).toHaveLength(0);
+    expect(tui.swarm.packets).toHaveLength(0);
+    expect(tui.swarm.shockwaveEnergy).toBeGreaterThan(0.5);
+  });
 });

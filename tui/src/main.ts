@@ -235,7 +235,7 @@ async function main() {
     view: controller.view,
     keys: controller.keys,
     theme: UNCENTRAL_THEME,
-    fps: 15,
+    fps: 30,
     mouse: true,
     // Gate Panic confirmation dialogs so external AI agents cannot trigger Panic stop autonomously.
     agent: agentServer({

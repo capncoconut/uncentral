@@ -146,6 +146,51 @@ export class PixelSurface {
     }
   }
 
+  /** Draws an alpha-blended pixel line clipped to `clip`. */
+  line(
+    x0: number,
+    y0: number,
+    x1: number,
+    y1: number,
+    color: number,
+    alpha: number,
+    clip: { left: number; top: number; right: number; bottom: number },
+  ) {
+    const dx = x1 - x0;
+    const dy = y1 - y0;
+    const steps = Math.max(1, Math.ceil(Math.hypot(dx, dy) * 1.4));
+    for (let i = 0; i <= steps; i++) {
+      const t = i / steps;
+      const px = Math.round(x0 + dx * t);
+      const py = Math.round(y0 + dy * t);
+      if (px >= clip.left && px < clip.right && py >= clip.top && py < clip.bottom) {
+        this.dot(px, py, color, alpha);
+      }
+    }
+  }
+
+  /** Draws an elliptical ring (used for Stealth onion relays & Panic shockwave blast). */
+  ring(
+    cx: number,
+    cy: number,
+    rx: number,
+    ry: number,
+    color: number,
+    alpha: number,
+    clip: { left: number; top: number; right: number; bottom: number },
+  ) {
+    if (rx <= 0.5 || ry <= 0.5 || alpha <= 0.01) return;
+    const steps = Math.max(18, Math.ceil(Math.PI * 2 * Math.max(rx, ry) * 1.5));
+    for (let i = 0; i < steps; i++) {
+      const a = (i / steps) * Math.PI * 2;
+      const px = Math.round(cx + Math.cos(a) * rx);
+      const py = Math.round(cy + Math.sin(a) * ry);
+      if (px >= clip.left && px < clip.right && py >= clip.top && py < clip.bottom) {
+        this.dot(px, py, color, alpha);
+      }
+    }
+  }
+
   /**
    * Draws a smooth glowing area curve with dotted horizontal gridlines, Bayer-dithered gradient
    * fill beneath the curve, eighth-block antialiased top edges, and a live tip glow.
