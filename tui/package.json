@@ -1,0 +1,25 @@
+{
+  "name": "uncentral-tui",
+  "version": "0.1.4",
+  "private": true,
+  "type": "module",
+  "description": "Interactive terminal UI for Uncentral powered by tui-sdk.dev over UID-authenticated daemon IPC",
+  "bin": {
+    "uncentral-tui": "./src/main.ts"
+  },
+  "scripts": {
+    "dev": "tsx src/main.ts",
+    "check": "tsc --noEmit",
+    "test": "vitest run",
+    "build:native": "scriptc build src/main.ts -o dist/uncentral-tui"
+  },
+  "dependencies": {
+    "tui": "^0.4.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2",
+    "vitest": "^3.1.2"
+  }
+}

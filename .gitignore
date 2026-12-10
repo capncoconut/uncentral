@@ -3,6 +3,8 @@
 /dist
 /web/node_modules
 /web/dist
+/tui/node_modules
+/tui/dist
 *.db
 *.db-shm
 *.db-wal

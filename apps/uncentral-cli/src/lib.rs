@@ -179,11 +179,14 @@ enum Commands {
     Rescan,
     /// Inspect active daemon downloads or queue a background model/dataset download (`--queue org/repo`).
     Transfers(QueueDownloadArgs),
-    /// Live-refreshing headless terminal dashboard for the running daemon (Ctrl+C to exit).
+    /// Live-refreshing terminal dashboard for the running daemon (auto-launches `uncentral-tui` if installed).
     Watch {
-        /// Refresh interval in seconds.
+        /// Refresh interval in seconds (used by the built-in plain fallback view).
         #[arg(long, default_value_t = 2)]
         interval: u64,
+        /// Force the built-in plain ANSI refresh loop even when `uncentral-tui` is available.
+        #[arg(long)]
+        plain: bool,
     },
     /// Detect all local open-weight models across HF, Ollama, LM Studio, MLX, and ~/models.
     Scan {
@@ -507,8 +510,8 @@ async fn run_async_command(cli: Cli) -> Result<()> {
         Commands::Transfers(args) => {
             return daemon_cmd::handle_transfers_command(&paths, args, cli.json).await;
         }
-        Commands::Watch { interval } => {
-            return daemon_cmd::handle_watch_command(&paths, interval).await;
+        Commands::Watch { interval, plain } => {
+            return daemon_cmd::handle_watch_command(&paths, interval, plain).await;
         }
         _ => {}
     }

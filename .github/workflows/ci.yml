@@ -58,6 +58,12 @@ jobs:
           npm test
           npm run test:tear
           npm run build
+      - name: Typecheck and test interactive TUI (tui-sdk.dev)
+        working-directory: tui
+        run: |
+          npm ci
+          npm run check
+          npm test
 
   tear-models:
     runs-on: ubuntu-latest
@@ -85,7 +91,7 @@ jobs:
           cargo fmt --manifest-path tests/tear-models/Cargo.toml -- --check
           cargo clippy --manifest-path tests/tear-models/Cargo.toml --all-targets -- -D warnings
           cargo build --manifest-path tests/tear-models/Cargo.toml --locked
-      - name: Run all 16 Rust Tear models
+      - name: Run all 17 Rust Tear models
         run: |
           set -e
           BIN=./tests/tear-models/target/debug/uncentral-tear-models

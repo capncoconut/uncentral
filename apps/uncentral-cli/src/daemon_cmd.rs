@@ -948,7 +948,19 @@ pub async fn handle_transfers_command(
     Ok(())
 }
 
-pub async fn handle_watch_command(paths: &AppPaths, interval_secs: u64) -> Result<()> {
+pub async fn handle_watch_command(paths: &AppPaths, interval_secs: u64, plain: bool) -> Result<()> {
+    // Prefer the interactive `uncentral-tui` companion binary (tui-sdk.dev) when installed
+    // on PATH or alongside `uncentral-ctl`, unless `--plain` was requested.
+    if !plain && let Some(tui_bin) = find_uncentral_tui_binary() {
+        let status = std::process::Command::new(&tui_bin)
+            .status()
+            .with_context(|| format!("launching interactive TUI at {}", tui_bin.display()))?;
+        if !status.success() {
+            bail!("uncentral-tui exited with status {status}");
+        }
+        return Ok(());
+    }
+
     let tick = Duration::from_secs(interval_secs.max(1));
     let mut timer = tokio::time::interval(tick);
     loop {
@@ -1008,6 +1020,31 @@ pub async fn handle_watch_command(paths: &AppPaths, interval_secs: u64) -> Resul
         }
     }
     Ok(())
+}
+
+fn find_uncentral_tui_binary() -> Option<PathBuf> {
+    let bin_name = if cfg!(windows) {
+        "uncentral-tui.exe"
+    } else {
+        "uncentral-tui"
+    };
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join(bin_name);
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(bin_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 fn truncate_label(s: &str, max_chars: usize) -> String {

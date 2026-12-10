@@ -59,7 +59,8 @@ uncentral-ctl daemon stop
 
 # Live daemon inspection & controls (all support --json)
 uncentral-ctl status                 # Live PID, uptime, seeder worker, peers, upload rate, points
-uncentral-ctl watch                  # Live-refreshing terminal dashboard (Ctrl+C to exit)
+uncentral-ctl watch                  # Launches interactive `uncentral-tui` if installed (or --plain ANSI loop)
+uncentral-ctl openface --endangered  # Inspect pinned-Ed25519-verified OpenFace Tier-0 endangered repos
 uncentral-ctl models                 # List detected & seeded models with peers, speeds, magnets
 uncentral-ctl seed <model>           # Enable seeding for a model (ID, org/repo, or unique substring)
 uncentral-ctl unseed <model>         # Disable seeding for a model
@@ -114,6 +115,11 @@ State paths can also be relocated for containers or multi-instance setups via `U
 ```bash
 # Headless CLI + daemon + seeder only (no Node/GTK/WebKit/D-Bus needed)
 cargo build --release
+
+# Optional interactive TUI powered by tui-sdk.dev (compiles to a ~2 MB native binary with scriptc)
+(cd tui && npm ci && npm run dev -- --demo)
+# Or compile native binary and install beside uncentral-ctl:
+(cd tui && npx scriptc build src/main.ts -o dist/uncentral-tui)
 
 # Optional desktop GUI + embedded Svelte UI (requires Node.js + platform WebView/GTK/keyring dev libs)
 (cd web && npm ci && npm run build)

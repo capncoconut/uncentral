@@ -1,0 +1,272 @@
+#!/usr/bin/env node
+/**
+ * `uncentral-tui`: interactive terminal UI for Uncentral built on `tui-sdk.dev`.
+ *
+ * Connects directly to the UID-authenticated `uncentral-daemon.sock` (works with both
+ * headless `uncentral-ctl daemon` and the unified desktop tray app), and exposes an
+ * optional `tui/agent` server (`uncentral-tui mcp`) for AI-agent terminal control.
+ */
+
+import { runApp } from "tui";
+import { agentServer } from "tui/agent";
+import { createUncentralTui, type DaemonTransport } from "./app.js";
+import {
+  type DaemonRequest,
+  type DaemonResponse,
+  type DaemonSnapshot,
+  readTailLogLines,
+  resolveDaemonPaths,
+  sendDaemonRequest,
+} from "./ipc.js";
+
+function createDemoTransport(): { transport: DaemonTransport; initialSnapshot: DaemonSnapshot } {
+  let state: DaemonSnapshot = {
+    pid: process.pid,
+    uptimeSecs: 14_820,
+    state: "seeding",
+    headline: "Uncentral · Sharing 2 models · 42.6 GB this month",
+    adaptiveReason: "AC power · balanced mode · zero-copy cache",
+    identityFingerprint: "9f4c2a1b8e03",
+    pointsTotal: 1_840,
+    streakDays: 14,
+    badgesCount: 4,
+    signedProofsCount: 96,
+    sharedBytesMonth: 42_600_000_000,
+    totalBytesUploaded: 184_200_000_000,
+    currentUploadBps: 18_400_000,
+    maxUploadBps: 40_000_000,
+    totalConnectedPeers: 9,
+    seederRunning: true,
+    mirrorEndpoint: "http://127.0.0.1:7869",
+    sharingEnabled: true,
+    strength: "Balanced",
+    stealthMode: false,
+    socks5Proxy: null,
+    panicActive: false,
+    scanning: false,
+    models: [
+      {
+        id: "hf:Qwen/Qwen3-0.6B-FP8@e5be08033360",
+        name: "Qwen/Qwen3-0.6B-FP8",
+        repoId: "Qwen/Qwen3-0.6B-FP8",
+        revision: "e5be08033360",
+        ecosystem: "Hugging Face",
+        sizeBytes: 1_078_885_538,
+        license: "Apache-2.0",
+        autoSeedEligible: true,
+        verified: true,
+        corrupted: false,
+        seedingEnabled: true,
+        uploadedBytes: 14_200_000_000,
+        uploadBps: 6_200_000,
+        connectedPeers: 4,
+        estimatedSeeders: 2,
+        infohashV2: "395ac0c66a6532ba8a6e2b9c733f8067b4288396aacca9cb6de10d2456754731",
+        magnetUri:
+          "magnet:?xt=urn:btmh:1220395ac0c66a6532ba8a6e2b9c733f8067b4288396aacca9cb6de10d2456754731",
+      },
+      {
+        id: "hf:deepseek-ai/DeepSeek-R1-Distill-Qwen-14B@main",
+        name: "deepseek-ai/DeepSeek-R1-Distill-Qwen-14B",
+        repoId: "deepseek-ai/DeepSeek-R1-Distill-Qwen-14B",
+        revision: "main",
+        ecosystem: "Hugging Face",
+        sizeBytes: 29_500_000_000,
+        license: "MIT",
+        autoSeedEligible: true,
+        verified: true,
+        corrupted: false,
+        seedingEnabled: true,
+        uploadedBytes: 28_400_000_000,
+        uploadBps: 12_200_000,
+        connectedPeers: 5,
+        estimatedSeeders: 1,
+        magnetUri: "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      },
+    ],
+    activeDownloads: [],
+    endangeredOpenFace: [
+      {
+        repoId: "allenai/Molmo3-8B",
+        repoType: "model",
+        revision: "main",
+        sizeBytes: 34_800_000_000,
+        license: "apache-2.0",
+        seederCount: 0,
+        health: "endangered",
+        verifiedWitnesses: 1,
+        infohashV2: "a".repeat(64),
+        magnetUri: `magnet:?xt=urn:btmh:1220${"a".repeat(64)}`,
+        summary: "Endangered Tier-0 multimodal open model.",
+      },
+      {
+        repoId: "open-thoughts/OpenThoughts3-1.2M",
+        repoType: "dataset",
+        revision: "main",
+        sizeBytes: 28_200_000_000,
+        license: "apache-2.0",
+        seederCount: 1,
+        health: "endangered",
+        verifiedWitnesses: 1,
+        infohashV2: "b".repeat(64),
+        magnetUri: `magnet:?xt=urn:btmh:1220${"b".repeat(64)}`,
+        summary: "Endangered pure-data reasoning corpus.",
+      },
+    ],
+  };
+
+  const transport: DaemonTransport = {
+    async send(req: DaemonRequest): Promise<DaemonResponse> {
+      switch (req.cmd) {
+        case "get_snapshot":
+          return { status: "snapshot", snapshot: state };
+        case "set_sharing":
+          state = { ...state, sharingEnabled: req.enabled, panicActive: false };
+          return {
+            status: "ack",
+            message: req.enabled ? "Sharing enabled (demo)" : "Sharing paused (demo)",
+            snapshot: state,
+          };
+        case "set_strength":
+          state = { ...state, strength: req.strength };
+          return {
+            status: "ack",
+            message: `Strength set to ${req.strength} (demo)`,
+            snapshot: state,
+          };
+        case "set_stealth":
+          state = { ...state, stealthMode: req.enabled };
+          return {
+            status: "ack",
+            message: req.enabled ? "Stealth mode enabled (demo)" : "Stealth mode disabled (demo)",
+            snapshot: state,
+          };
+        case "set_model_seeding":
+          state = {
+            ...state,
+            models: state.models.map((m) =>
+              m.id === req.model_query ? { ...m, seedingEnabled: req.enabled } : m,
+            ),
+          };
+          return {
+            status: "ack",
+            message: `Updated ${req.model_query} (demo)`,
+            snapshot: state,
+          };
+        case "start_download":
+          state = {
+            ...state,
+            activeDownloads: [
+              ...state.activeDownloads,
+              {
+                id: `dl-demo-${Date.now()}`,
+                repoId: req.repo_id,
+                isDataset: req.is_dataset,
+                status: "downloading",
+                source: req.magnet ? "p2p-magnet" : "bep19+p2p",
+                message: "Fetching verified pieces (demo)",
+              },
+            ],
+          };
+          return {
+            status: "ack",
+            message: `Queued ${req.repo_id} (demo)`,
+            snapshot: state,
+          };
+        case "rescan_now":
+          return { status: "ack", message: "Rescan triggered (demo)", snapshot: state };
+        case "panic_stop":
+          state = {
+            ...state,
+            panicActive: true,
+            sharingEnabled: false,
+            seederRunning: false,
+            currentUploadBps: 0,
+            totalConnectedPeers: 0,
+            endangeredOpenFace: [],
+          };
+          return { status: "ack", message: "Panic stop complete (demo)", snapshot: state };
+        default:
+          return { status: "ack", message: "OK", snapshot: state };
+      }
+    },
+  };
+
+  return { transport, initialSnapshot: state };
+}
+
+async function main() {
+  const isDemo = process.argv.includes("--demo");
+  const paths = resolveDaemonPaths();
+  let appRef: ReturnType<typeof runApp> | null = null;
+
+  let transport: DaemonTransport;
+  let initialSnapshot: DaemonSnapshot | null = null;
+
+  if (isDemo) {
+    const demo = createDemoTransport();
+    transport = demo.transport;
+    initialSnapshot = demo.initialSnapshot;
+  } else {
+    transport = {
+      send: (req) => sendDaemonRequest(req, paths, 3000),
+    };
+    try {
+      const resp = await transport.send({ cmd: "get_snapshot" });
+      if (resp.status === "snapshot") {
+        initialSnapshot = resp.snapshot;
+      }
+    } catch {
+      initialSnapshot = null;
+    }
+  }
+
+  const controller = createUncentralTui({
+    transport,
+    initialSnapshot,
+    initialLogs: isDemo
+      ? ["[demo] uncentral-tui connected to simulated daemon", "[demo] 2 verified models hosting"]
+      : readTailLogLines(paths.logPath, 200),
+    onRedraw: () => appRef?.redraw(),
+    onQuit: () => appRef?.stop(),
+  });
+
+  const app = runApp({
+    view: controller.view,
+    keys: controller.keys,
+    mouse: true,
+    // Gate Panic confirmation dialogs so external AI agents cannot trigger Panic stop autonomously.
+    agent: agentServer({
+      name: "uncentral",
+      allow: (step) => step.component !== "dialog",
+    }),
+  });
+  appRef = app;
+
+  const pollTimer = setInterval(() => {
+    if (!isDemo) {
+      void transport
+        .send({ cmd: "get_snapshot" })
+        .then((resp) => {
+          if (resp.status === "snapshot") {
+            controller.setSnapshot(resp.snapshot);
+          }
+        })
+        .catch(() => {
+          controller.setSnapshot(
+            null,
+            "Daemon offline · run `uncentral-ctl daemon start` or launch Uncentral tray app",
+          );
+        });
+      controller.setLogs(readTailLogLines(paths.logPath, 200));
+    }
+  }, 1500);
+
+  try {
+    await app.done();
+  } finally {
+    clearInterval(pollTimer);
+  }
+}
+
+void main();
