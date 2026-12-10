@@ -21,9 +21,12 @@ use std::time::Instant;
 
 use chrono::{Datelike, Local, Timelike};
 use thiserror::Error;
+#[cfg(feature = "os-keyring")]
 use tracing::warn;
 use uncentral_adaptive::{PowerSource, SystemSnapshot, ThermalPressure};
-use uncentral_core::{AppConfig, BUNDLE_ID, NetworkMode};
+#[cfg(feature = "os-keyring")]
+use uncentral_core::BUNDLE_ID;
+use uncentral_core::{AppConfig, NetworkMode};
 use uncentral_crypto::MasterKey;
 use uncentral_hasher::HashConcurrency;
 use zeroize::Zeroize;
@@ -52,31 +55,45 @@ pub struct AppPaths {
 }
 
 impl AppPaths {
-    /// Resolves platform-standard Uncentral directories (`Application Support`, XDG, AppData).
+    /// Resolves platform-standard Uncentral directories (`Application Support`, XDG, AppData),
+    /// honoring optional `UNCENTRAL_HOME`, `UNCENTRAL_DATA_DIR`, `UNCENTRAL_CACHE_DIR`, and
+    /// `UNCENTRAL_RUNTIME_DIR` environment overrides for headless deployments and testing.
     pub fn resolve() -> Self {
-        if let Some(proj) = directories::ProjectDirs::from("org", "uncentral", "Uncentral") {
+        let base_override = std::env::var_os("UNCENTRAL_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let (default_data, default_cache, default_runtime) = if let Some(ref root) = base_override {
+            (root.join("data"), root.join("cache"), root.join("run"))
+        } else if let Some(proj) = directories::ProjectDirs::from("org", "uncentral", "Uncentral") {
             let data_dir = proj.data_local_dir().to_path_buf();
             let cache_dir = proj.cache_dir().to_path_buf();
             let runtime_dir = proj
                 .runtime_dir()
                 .map_or_else(|| cache_dir.join("run"), Path::to_path_buf);
-            let db_path = data_dir.join("uncentral.db");
-            let staging_dir = cache_dir.join("staging");
-            return Self {
-                data_dir,
-                cache_dir,
-                runtime_dir,
-                db_path,
-                staging_dir,
-            };
-        }
-        let fallback = PathBuf::from(".uncentral");
+            (data_dir, cache_dir, runtime_dir)
+        } else {
+            let fallback = PathBuf::from(".uncentral");
+            (fallback.clone(), fallback.clone(), fallback.join("run"))
+        };
+
+        let data_dir = std::env::var_os("UNCENTRAL_DATA_DIR")
+            .filter(|v| !v.is_empty())
+            .map_or(default_data, PathBuf::from);
+        let cache_dir = std::env::var_os("UNCENTRAL_CACHE_DIR")
+            .filter(|v| !v.is_empty())
+            .map_or(default_cache, PathBuf::from);
+        let runtime_dir = std::env::var_os("UNCENTRAL_RUNTIME_DIR")
+            .filter(|v| !v.is_empty())
+            .map_or(default_runtime, PathBuf::from);
+
+        let db_path = data_dir.join("uncentral.db");
+        let staging_dir = cache_dir.join("staging");
         Self {
-            db_path: fallback.join("uncentral.db"),
-            staging_dir: fallback.join("staging"),
-            runtime_dir: fallback.join("run"),
-            cache_dir: fallback.clone(),
-            data_dir: fallback,
+            data_dir,
+            cache_dir,
+            runtime_dir,
+            db_path,
+            staging_dir,
         }
     }
 
@@ -108,12 +125,14 @@ pub trait KeyVault: Send + Sync {
 }
 
 /// Production OS KeyVault using macOS Keychain, Windows Credential Manager, or Linux Secret Service.
+#[cfg(feature = "os-keyring")]
 #[derive(Debug, Clone)]
 pub struct OsKeyVault {
     service: String,
     account: String,
 }
 
+#[cfg(feature = "os-keyring")]
 impl Default for OsKeyVault {
     fn default() -> Self {
         Self {
@@ -123,6 +142,7 @@ impl Default for OsKeyVault {
     }
 }
 
+#[cfg(feature = "os-keyring")]
 impl KeyVault for OsKeyVault {
     fn load_or_create_master_key(&self) -> Result<MasterKey, PlatformError> {
         let entry = keyring::Entry::new(&self.service, &self.account)
@@ -225,18 +245,22 @@ impl KeyVault for FileFallbackKeyVault {
     }
 }
 
-/// Loads the master wrapping key from the OS KeyVault, falling back cleanly only on headless Linux.
+/// Loads the master wrapping key from the OS KeyVault (when compiled with `os-keyring`),
+/// falling back cleanly to a `0600` local key file on headless systems.
 pub fn load_or_create_master_key_with_fallback(
     paths: &AppPaths,
 ) -> Result<MasterKey, PlatformError> {
-    let os_vault = OsKeyVault::default();
-    match os_vault.load_or_create_master_key() {
-        Ok(k) => Ok(k),
-        Err(err) => {
-            warn!(error = %err, "OS KeyVault unavailable; falling back to 0600 local key file");
-            FileFallbackKeyVault::new(&paths.data_dir).load_or_create_master_key()
+    #[cfg(feature = "os-keyring")]
+    {
+        let os_vault = OsKeyVault::default();
+        match os_vault.load_or_create_master_key() {
+            Ok(k) => return Ok(k),
+            Err(err) => {
+                warn!(error = %err, "OS KeyVault unavailable; falling back to 0600 local key file");
+            }
         }
     }
+    FileFallbackKeyVault::new(&paths.data_dir).load_or_create_master_key()
 }
 
 /// Detects whether a directory resides on NVMe/SSD (`HighParallel`) or a rotational HDD
@@ -244,7 +268,25 @@ pub fn load_or_create_master_key_with_fallback(
 pub fn detect_hash_concurrency_for_path(path: &Path) -> HashConcurrency {
     #[cfg(target_os = "linux")]
     {
-        // Inspect /sys/block/*/queue/rotational (best-effort conservative default)
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(meta) = fs::metadata(path) {
+            let dev = meta.dev();
+            let maj = libc::major(dev);
+            let min = libc::minor(dev);
+            let candidates = [
+                PathBuf::from(format!("/sys/dev/block/{maj}:{min}/queue/rotational")),
+                PathBuf::from(format!("/sys/dev/block/{maj}:{min}/../queue/rotational")),
+            ];
+            for candidate in &candidates {
+                if let Ok(val) = fs::read_to_string(candidate) {
+                    return match val.trim() {
+                        "1" => HashConcurrency::SequentialHdd,
+                        _ => HashConcurrency::HighParallel,
+                    };
+                }
+            }
+        }
+        // Fallback: inspect /sys/block/*/queue/rotational
         if let Ok(entries) = fs::read_dir("/sys/block") {
             let mut saw_rotational = false;
             let mut saw_ssd = false;

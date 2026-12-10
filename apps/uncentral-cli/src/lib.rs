@@ -1,11 +1,14 @@
-//! `uncentral-ctl`: headless CLI, goal-planner JSON gateway, MCP stdio server, and agent harness
-//! installer for Uncentral (Pi, OMP, Hermes, Claude Code, Cursor, Antigravity).
+//! `uncentral-ctl`: headless daemon, CLI, goal-planner JSON gateway, MCP stdio server, and agent
+//! harness installer for Uncentral (Pi, OMP, Hermes, Claude Code, Cursor, Antigravity).
+
+mod daemon_cmd;
 
 use std::io::Read;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
+use daemon_cmd::{DaemonAction, DaemonRunArgs, QueueDownloadArgs};
 use uncentral_agent::hf_mirror::{LocalHfMirror, MirrorConfig};
 use uncentral_agent::install::{
     AgentHarness, InstallOptions, detect_installed_harnesses, install_for_harnesses,
@@ -18,7 +21,7 @@ use uncentral_agent::planner::{
 };
 use uncentral_agent::publish::{PublishOptions, publish_local_asset};
 use uncentral_agent::{AGENT_ONBOARDING_PROMPT, CARDS_COMPACT, redact_home_path};
-use uncentral_core::format_bytes_human;
+use uncentral_core::{SeedingStrength, format_bytes_human};
 use uncentral_discovery::pirateface::lookup_pirateface_listing;
 use uncentral_discovery::{
     GitHubDevicePollResult, build_leaderboard_nip78_event, fetch_github_login,
@@ -87,6 +90,16 @@ impl From<CliStrength> for StrengthParam {
     }
 }
 
+impl From<CliStrength> for SeedingStrength {
+    fn from(value: CliStrength) -> Self {
+        match value {
+            CliStrength::Gentle => Self::Gentle,
+            CliStrength::Balanced => Self::Balanced,
+            CliStrength::Helpful => Self::Helpful,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliToggle {
     On,
@@ -134,6 +147,43 @@ impl From<CliHarness> for AgentHarness {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Run or manage the headless Uncentral background seeder daemon (foreground by default for systemd/Docker).
+    Daemon {
+        #[command(subcommand)]
+        action: Option<DaemonAction>,
+        #[command(flatten)]
+        args: DaemonRunArgs,
+    },
+    /// List detected local models with live seeding status, peers, upload rate, and magnet URIs.
+    Models {
+        /// Only show models currently enabled for seeding.
+        #[arg(long)]
+        seeding_only: bool,
+    },
+    /// Enable seeding for a specific local model (by ID, `org/repo`, or unique name substring).
+    Seed {
+        /// Model identifier, repo ID, or unique display-name substring.
+        model: String,
+    },
+    /// Disable seeding for a specific local model (by ID, `org/repo`, or unique name substring).
+    Unseed {
+        /// Model identifier, repo ID, or unique display-name substring.
+        model: String,
+    },
+    /// Pause all active P2P sharing (applies live if daemon is running).
+    Pause,
+    /// Resume P2P sharing (applies live if daemon is running).
+    Resume,
+    /// Trigger an immediate rescan of local model caches (live in running daemon, or one-shot offline).
+    Rescan,
+    /// Inspect active daemon downloads or queue a background model/dataset download (`--queue org/repo`).
+    Transfers(QueueDownloadArgs),
+    /// Live-refreshing headless terminal dashboard for the running daemon (Ctrl+C to exit).
+    Watch {
+        /// Refresh interval in seconds.
+        #[arg(long, default_value_t = 2)]
+        interval: u64,
+    },
     /// Detect all local open-weight models across HF, Ollama, LM Studio, MLX, and ~/models.
     Scan {
         /// Also hash files incrementally, verify official SHA-256 digests, and compute hybrid v2/v1 infohashes.
@@ -379,18 +429,27 @@ where
     I: IntoIterator<Item = T>,
     T: Into<std::ffi::OsString> + Clone,
 {
+    let cli = Cli::parse_from(args);
+    let is_foreground_daemon = matches!(
+        cli.command,
+        Commands::Daemon {
+            action: None | Some(DaemonAction::Run(_)),
+            ..
+        }
+    );
+
     // Always log to stderr so stdout remains clean for `--json` and `mcp` JSON-RPC streams.
+    let default_filter = if is_foreground_daemon { "info" } else { "warn" };
     let _ = tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_filter)),
         )
         .with_target(false)
         .try_init();
 
     verify_self_integrity().context("binary self-integrity check failed")?;
-    let cli = Cli::parse_from(args);
 
     // Zero-spawn fast paths that need no Tokio runtime, keychain, or SQLite access.
     match &cli.command {
@@ -423,6 +482,21 @@ where
 async fn run_async_command(cli: Cli) -> Result<()> {
     let paths = AppPaths::resolve();
     paths.ensure_dirs()?;
+
+    // Commands that manage or talk purely over daemon IPC without opening the encrypted DB directly.
+    match cli.command {
+        Commands::Daemon { action, args } => {
+            return daemon_cmd::handle_daemon_command(action, args, &paths, cli.json).await;
+        }
+        Commands::Transfers(args) => {
+            return daemon_cmd::handle_transfers_command(&paths, args, cli.json).await;
+        }
+        Commands::Watch { interval } => {
+            return daemon_cmd::handle_watch_command(&paths, interval).await;
+        }
+        _ => {}
+    }
+
     let master_key = load_or_create_master_key_with_fallback(&paths)?;
     let store = EncryptedStore::open(
         &paths.db_path,
@@ -433,6 +507,44 @@ async fn run_async_command(cli: Cli) -> Result<()> {
     let mut session = AgentSession::new();
 
     match cli.command {
+        Commands::Daemon { .. } | Commands::Transfers(_) | Commands::Watch { .. } => {
+            unreachable!()
+        }
+        Commands::Models { seeding_only } => {
+            daemon_cmd::handle_models_command(&paths, &store, seeding_only, cli.json).await?;
+        }
+        Commands::Seed { model } => {
+            daemon_cmd::handle_set_model_seeding(&paths, &store, &model, true, cli.json).await?;
+        }
+        Commands::Unseed { model } => {
+            daemon_cmd::handle_set_model_seeding(&paths, &store, &model, false, cli.json).await?;
+        }
+        Commands::Pause => {
+            daemon_cmd::handle_set_sharing(&paths, &store, false, cli.json).await?;
+        }
+        Commands::Resume => {
+            daemon_cmd::handle_set_sharing(&paths, &store, true, cli.json).await?;
+        }
+        Commands::Rescan => {
+            if !daemon_cmd::try_live_rescan(&paths, cli.json).await? {
+                let req = AchieveRequest {
+                    goals: vec![GoalKind::Scan],
+                    scan: Some(ScanSpec::default()),
+                    ..Default::default()
+                };
+                let receipt = session.execute(&req, &paths, &store, &mut identity).await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&receipt)?);
+                } else {
+                    let count = receipt
+                        .results
+                        .get("scan")
+                        .and_then(|s| s["models"].as_array())
+                        .map_or(0, Vec::len);
+                    println!("Daemon stopped; completed one-shot local scan ({count} model(s) found).");
+                }
+            }
+        }
         Commands::Mcp => {
             serve_stdio(&paths, &store, &mut identity).await?;
         }
@@ -509,6 +621,9 @@ async fn run_async_command(cli: Cli) -> Result<()> {
             }
         }
         Commands::Status => {
+            if daemon_cmd::try_show_live_status(&paths, cli.json).await? {
+                return Ok(());
+            }
             let req = AchieveRequest {
                 goals: vec![GoalKind::Status],
                 ..Default::default()
@@ -518,6 +633,7 @@ async fn run_async_command(cli: Cli) -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&receipt)?);
             } else if let Some(st) = receipt.results.get("status") {
                 println!("Uncentral Status");
+                println!("  Daemon:          stopped (run `uncentral-ctl daemon start`)");
                 println!(
                     "  Anonymous ID:    {}",
                     st["anonymous_id"].as_str().unwrap_or("")
@@ -725,12 +841,16 @@ async fn run_async_command(cli: Cli) -> Result<()> {
             socks5_proxy,
             plan_only,
         } => {
+            let live_strength = strength.map(Into::into);
+            let live_sharing = sharing.map(CliToggle::as_bool);
+            let live_stealth = stealth.map(CliToggle::as_bool);
+            let live_proxy = socks5_proxy.clone();
             let req = AchieveRequest {
                 goals: vec![GoalKind::Configure],
                 configure: Some(ConfigureSpec {
                     strength: strength.map(Into::into),
-                    sharing: sharing.map(CliToggle::as_bool),
-                    stealth: stealth.map(CliToggle::as_bool),
+                    sharing: live_sharing,
+                    stealth: live_stealth,
                     socks5_proxy,
                     ..Default::default()
                 }),
@@ -738,10 +858,29 @@ async fn run_async_command(cli: Cli) -> Result<()> {
                 ..Default::default()
             };
             let receipt = session.execute(&req, &paths, &store, &mut identity).await?;
+            let live_applied = if plan_only {
+                false
+            } else {
+                daemon_cmd::propagate_config_to_daemon(
+                    &paths,
+                    live_strength,
+                    live_sharing,
+                    live_stealth,
+                    live_proxy,
+                )
+                .await
+            };
             if cli.json {
-                println!("{}", serde_json::to_string_pretty(&receipt)?);
+                let mut val = serde_json::to_value(&receipt)?;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert(String::from("daemon_live_applied"), serde_json::json!(live_applied));
+                }
+                println!("{}", serde_json::to_string_pretty(&val)?);
             } else {
                 println!("{}", serde_json::to_string_pretty(&receipt.results)?);
+                if live_applied {
+                    println!("Applied live to running Uncentral daemon.");
+                }
             }
         }
         Commands::ExportProofs { base_address, out } => {
@@ -771,6 +910,9 @@ async fn run_async_command(cli: Cli) -> Result<()> {
             }
         }
         Commands::Panic { rotate_identity } => {
+            if daemon_cmd::try_live_panic(&paths, rotate_identity, cli.json).await? {
+                return Ok(());
+            }
             let req = AchieveRequest {
                 goals: vec![GoalKind::Panic],
                 confirm_panic: true,

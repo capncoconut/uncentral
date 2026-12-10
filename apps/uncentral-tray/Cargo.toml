@@ -21,7 +21,7 @@ uncentral-hasher = { workspace = true }
 uncentral-adaptive = { workspace = true }
 uncentral-points = { workspace = true }
 uncentral-discovery = { workspace = true }
-uncentral-platform = { workspace = true }
+uncentral-platform = { workspace = true, features = ["os-keyring"] }
 uncentral-ipc = { workspace = true }
 uncentral-agent = { workspace = true }
 tokio = { workspace = true }

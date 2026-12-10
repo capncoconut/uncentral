@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use uncentral_core::{HybridInfoHash, NetworkMode};
+use uncentral_core::{HybridInfoHash, NetworkMode, SeedingStrength};
 use uncentral_crypto::ct_eq_token;
 
 /// Maximum permitted IPC frame payload (4 MiB) to prevent memory exhaustion.
@@ -216,9 +216,174 @@ pub mod unix_transport {
     }
 }
 
-/// Computes the default local runtime IPC socket path for the current user.
+/// Computes the default local runtime IPC socket path for the current user (`uncentral-seeder`).
 pub fn default_socket_path(runtime_dir: &Path) -> PathBuf {
     runtime_dir.join("uncentral-seeder.sock")
+}
+
+/// Computes the default local runtime IPC socket path for the headless daemon control plane.
+pub fn default_daemon_socket_path(runtime_dir: &Path) -> PathBuf {
+    runtime_dir.join("uncentral-daemon.sock")
+}
+
+/// Computes the default PID file path for the headless daemon.
+pub fn default_daemon_pid_path(runtime_dir: &Path) -> PathBuf {
+    runtime_dir.join("uncentral-daemon.pid")
+}
+
+/// Computes the default endpoint descriptor path for non-Unix daemon IPC.
+pub fn default_daemon_endpoint_path(runtime_dir: &Path) -> PathBuf {
+    runtime_dir.join("uncentral-daemon.endpoint")
+}
+
+/// High-level operational state of the Uncentral daemon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DaemonState {
+    /// Actively seeding one or more models.
+    Seeding,
+    /// Ready and idle (no active seeds or waiting for models).
+    Idle,
+    /// Paused due to user pause, battery, thermal pressure, or metered network.
+    Paused,
+    /// Stealth mode active (Tor / VPN SOCKS5 only, UDP disabled).
+    Stealth,
+    /// Panic mode active or critical alert.
+    Alert,
+}
+
+impl std::fmt::Display for DaemonState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Seeding => f.write_str("seeding"),
+            Self::Idle => f.write_str("idle"),
+            Self::Paused => f.write_str("paused"),
+            Self::Stealth => f.write_str("stealth"),
+            Self::Alert => f.write_str("alert"),
+        }
+    }
+}
+
+/// Live or recent download job tracked by the daemon.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonDownloadJob {
+    pub id: String,
+    pub repo_id: String,
+    pub is_dataset: bool,
+    pub status: String,
+    pub source: String,
+    pub message: String,
+}
+
+/// Live per-model state exposed by the daemon control plane.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonModelSnapshot {
+    pub id: String,
+    pub name: String,
+    pub repo_id: Option<String>,
+    pub revision: Option<String>,
+    pub ecosystem: String,
+    pub size_bytes: u64,
+    pub license: String,
+    pub auto_seed_eligible: bool,
+    pub verified: bool,
+    pub corrupted: bool,
+    pub quarantine_reason: Option<String>,
+    pub seeding_enabled: bool,
+    pub uploaded_bytes: u64,
+    pub upload_bps: u64,
+    pub connected_peers: u32,
+    pub estimated_seeders: u32,
+    pub infohash_v2: Option<String>,
+    pub magnet_uri: Option<String>,
+    pub web_seed_url: Option<String>,
+}
+
+/// Full zero-PII live snapshot of the running Uncentral daemon.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonSnapshot {
+    pub pid: u32,
+    pub uptime_secs: u64,
+    pub state: DaemonState,
+    pub headline: String,
+    pub adaptive_reason: String,
+    pub identity_fingerprint: String,
+    pub points_total: u64,
+    pub streak_days: u32,
+    pub badges_count: u32,
+    pub signed_proofs_count: u64,
+    pub shared_bytes_month: u64,
+    pub total_bytes_uploaded: u64,
+    pub current_upload_bps: u64,
+    pub max_upload_bps: u64,
+    pub total_connected_peers: u32,
+    pub seeder_running: bool,
+    pub mirror_endpoint: Option<String>,
+    pub sharing_enabled: bool,
+    pub strength: SeedingStrength,
+    pub stealth_mode: bool,
+    pub socks5_proxy: Option<String>,
+    pub panic_active: bool,
+    pub scanning: bool,
+    pub models: Vec<DaemonModelSnapshot>,
+    pub active_downloads: Vec<DaemonDownloadJob>,
+}
+
+/// Control requests sent from `uncentral-ctl` to a running headless daemon.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum DaemonRequest {
+    /// Lightweight liveness check.
+    Ping,
+    /// Fetch the full live status, models, swarm metrics, and active downloads.
+    GetSnapshot,
+    /// Enable or pause master seeding.
+    SetSharing { enabled: bool },
+    /// Update adaptive seeding strength (`gentle`, `balanced`, `helpful`).
+    SetStrength { strength: SeedingStrength },
+    /// Toggle Stealth mode and optionally update the SOCKS5 proxy address.
+    SetStealth {
+        enabled: bool,
+        socks5_proxy: Option<String>,
+    },
+    /// Enable or disable seeding for a specific detected model (by ID, repo ID, or display name).
+    SetModelSeeding { model_query: String, enabled: bool },
+    /// Queue a background download job inside the daemon.
+    StartDownload {
+        repo_id: String,
+        rev: String,
+        is_dataset: bool,
+        magnet: Option<String>,
+    },
+    /// Trigger an immediate background rescan of local model caches.
+    RescanNow,
+    /// Immediately kill seeder, stop mDNS, wipe staging & transient state, optionally rotate ID.
+    PanicStop { rotate_identity: bool },
+    /// Gracefully shut down the daemon and its child seeder process.
+    Shutdown,
+}
+
+/// Responses returned by the headless daemon over local control IPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum DaemonResponse {
+    Pong {
+        pid: u32,
+        uptime_secs: u64,
+    },
+    Snapshot {
+        snapshot: Box<DaemonSnapshot>,
+    },
+    Ack {
+        message: String,
+        snapshot: Option<Box<DaemonSnapshot>>,
+    },
+    Error {
+        message: String,
+    },
 }
 
 #[cfg(test)]

@@ -12,6 +12,10 @@ path = "src/main.rs"
 [lints]
 workspace = true
 
+[features]
+default = []
+os-keyring = ["uncentral-platform/os-keyring"]
+
 [dependencies]
 uncentral-core = { workspace = true }
 uncentral-crypto = { workspace = true }
@@ -23,8 +27,10 @@ uncentral-adaptive = { workspace = true }
 uncentral-points = { workspace = true }
 uncentral-discovery = { workspace = true }
 uncentral-platform = { workspace = true }
+uncentral-ipc = { workspace = true }
 uncentral-updater = { workspace = true }
 uncentral-agent = { workspace = true }
+uncentral-daemon = { workspace = true }
 directories = { workspace = true }
 tokio = { workspace = true }
 reqwest = { workspace = true }

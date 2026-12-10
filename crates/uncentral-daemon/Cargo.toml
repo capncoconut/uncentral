@@ -1,0 +1,32 @@
+[package]
+name = "uncentral-daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+uncentral-core = { workspace = true }
+uncentral-crypto = { workspace = true }
+uncentral-storage = { workspace = true }
+uncentral-scanner = { workspace = true }
+uncentral-hasher = { workspace = true }
+uncentral-adaptive = { workspace = true }
+uncentral-points = { workspace = true }
+uncentral-discovery = { workspace = true }
+uncentral-platform = { workspace = true }
+uncentral-ipc = { workspace = true }
+uncentral-agent = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+hex = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

@@ -37,9 +37,39 @@ Download packaged apps from [GitHub Releases](https://github.com/wrong-nebula/un
   </tr>
 </table>
 
-## Quick Start (CLI & AI Agents)
+## Quick Start (Headless Daemon, CLI & AI Agents)
+
+Uncentral builds and runs completely headless with **zero GUI, WebKitGTK, X11/Wayland, Node.js, or D-Bus/keyring system dependencies**:
 
 ```bash
+# Build headless daemon + CLI + isolated seeder worker (default workspace members)
+cargo build --release
+
+# Install binaries into ~/.local/bin (optional)
+install -Dm755 target/release/uncentral-ctl target/release/uncentral-seeder ~/.local/bin/
+
+# Run headless daemon in foreground (for systemd, Docker, tmux)
+uncentral-ctl daemon --port 6881 --mirror-port 7869
+
+# Or manage it detached in the background
+uncentral-ctl daemon start --port 6881 --mirror-port 7869
+uncentral-ctl daemon status
+uncentral-ctl daemon logs --lines 50
+uncentral-ctl daemon stop
+
+# Live daemon inspection & controls (all support --json)
+uncentral-ctl status                 # Live PID, uptime, seeder worker, peers, upload rate, points
+uncentral-ctl watch                  # Live-refreshing terminal dashboard (Ctrl+C to exit)
+uncentral-ctl models                 # List detected & seeded models with peers, speeds, magnets
+uncentral-ctl seed <model>           # Enable seeding for a model (ID, org/repo, or unique substring)
+uncentral-ctl unseed <model>         # Disable seeding for a model
+uncentral-ctl pause                  # Pause sharing live
+uncentral-ctl resume                 # Resume sharing live
+uncentral-ctl rescan                 # Trigger an immediate local cache rescan
+uncentral-ctl config --strength helpful --stealth off   # Persists & applies live to running daemon
+uncentral-ctl transfers              # Inspect active daemon downloads (or --queue org/repo)
+uncentral-ctl panic --rotate-identity # Kill seeder immediately, wipe transient caches, rotate ID
+
 # Scan & verify local models & pure-data datasets (read-only)
 uncentral-ctl scan --verify --json
 
@@ -50,7 +80,7 @@ uncentral-ctl ensure open/clean-corpus --dataset --verify --json
 # Direct zero-HF P2P install from a BitTorrent magnet URI (BEP-5 DHT + LAN LSD + BEP-9 ut_metadata + BEP-52)
 uncentral-ctl download-magnet "magnet:?xt=urn:btih:..." --repo-id org/model
 
-# Local transparent HF_ENDPOINT mirror (zero code changes in transformers, vLLM, MLX, datasets)
+# Standalone local transparent HF_ENDPOINT mirror (zero code changes in transformers, vLLM, MLX, datasets)
 uncentral-ctl mirror --port 7869
 HF_ENDPOINT=http://127.0.0.1:7869 python -c "from transformers import AutoModel; ..."
 
@@ -68,10 +98,24 @@ uncentral-ctl check-update --pubkey <key1_hex> --pubkey <key2_hex>
 uncentral-ctl agent install
 ```
 
+### Linux `systemd` User Service (Headless Server)
+
+```bash
+install -Dm755 target/release/uncentral-ctl target/release/uncentral-seeder ~/.local/bin/
+install -Dm644 packaging/linux/uncentral.service ~/.config/systemd/user/uncentral.service
+systemctl --user daemon-reload
+systemctl --user enable --now uncentral.service
+```
+
+State paths can also be relocated for containers or multi-instance setups via `UNCENTRAL_HOME` (or `UNCENTRAL_DATA_DIR`, `UNCENTRAL_CACHE_DIR`, `UNCENTRAL_RUNTIME_DIR`).
+
 ## Build & Package From Source
 
 ```bash
-# Build embedded desktop UI + release binaries
+# Headless CLI + daemon + seeder only (no Node/GTK/WebKit/D-Bus needed)
+cargo build --release
+
+# Optional desktop GUI + embedded Svelte UI (requires Node.js + platform WebView/GTK/keyring dev libs)
 (cd web && npm ci && npm run build)
 cargo build --workspace --release
 
