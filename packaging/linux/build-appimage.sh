@@ -47,6 +47,10 @@ cat > "$APPDIR/AppRun" <<'EOF'
 #!/usr/bin/env bash
 HERE="$(dirname "$(readlink -f "${0}")")"
 export PATH="$HERE/usr/bin:$PATH"
+if [[ -n "${WAYLAND_DISPLAY:-}" && -n "${DISPLAY:-}" ]]; then
+  export GDK_BACKEND="${GDK_BACKEND:-x11}"
+  export WINIT_UNIX_BACKEND="${WINIT_UNIX_BACKEND:-x11}"
+fi
 exec "$HERE/usr/bin/uncentral" "$@"
 EOF
 chmod 755 "$APPDIR/AppRun"

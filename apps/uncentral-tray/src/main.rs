@@ -379,6 +379,24 @@ fn main() -> Result<()> {
         "starting Uncentral native menu bar / system tray app"
     );
 
+    // On Wayland Linux desktops with XWayland available, steer winit + WebKitGTK onto X11
+    // unless the user explicitly chose a backend so `wry` mounts cleanly without crashes.
+    #[cfg(target_os = "linux")]
+    {
+        let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+        let has_x11 = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
+        if has_wayland && has_x11 {
+            if std::env::var_os("GDK_BACKEND").is_none() {
+                // SAFETY: called on single-threaded startup before spawning any worker threads.
+                unsafe { std::env::set_var("GDK_BACKEND", "x11") };
+            }
+            if std::env::var_os("WINIT_UNIX_BACKEND").is_none() {
+                // SAFETY: called on single-threaded startup before spawning any worker threads.
+                unsafe { std::env::set_var("WINIT_UNIX_BACKEND", "x11") };
+            }
+        }
+    }
+
     let mut builder = EventLoop::<UserEvent>::with_user_event();
     #[cfg(target_os = "macos")]
     {

@@ -5077,7 +5077,7 @@ dependencies = [
 
 [[package]]
 name = "uncentral-adaptive"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "uncentral-core",
@@ -5086,7 +5086,7 @@ dependencies = [
 
 [[package]]
 name = "uncentral-agent"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -5114,7 +5114,7 @@ dependencies = [
 
 [[package]]
 name = "uncentral-cache-writer"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "directories",
  "hex",
@@ -5127,7 +5127,7 @@ dependencies = [
 
 [[package]]
 name = "uncentral-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5156,7 +5156,7 @@ dependencies = [
 
 [[package]]
 name = "uncentral-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "hex",
  "serde",
@@ -5165,7 +5165,7 @@ dependencies = [
 
 [[package]]
 name = "uncentral-crypto"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake3",
  "chacha20poly1305",
@@ -5182,7 +5182,7 @@ dependencies = [
 
 [[package]]
 name = "uncentral-discovery"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "futures-util",
@@ -5206,7 +5206,7 @@ dependencies = [
 
 [[package]]
 name = "uncentral-hasher"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake3",
  "hex",
@@ -5227,7 +5227,7 @@ dependencies = [
 
 [[package]]
 name = "uncentral-ipc"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "hex",
  "libc",
@@ -5242,7 +5242,7 @@ dependencies = [
 
 [[package]]
 name = "uncentral-libtorrent-sys"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cxx",
  "cxx-build",
@@ -5251,7 +5251,7 @@ dependencies = [
 
 [[package]]
 name = "uncentral-license"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde_json",
  "spdx",
@@ -5260,7 +5260,7 @@ dependencies = [
 
 [[package]]
 name = "uncentral-platform"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "directories",
@@ -5280,7 +5280,7 @@ dependencies = [
 
 [[package]]
 name = "uncentral-points"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake3",
  "hex",
@@ -5293,7 +5293,7 @@ dependencies = [
 
 [[package]]
 name = "uncentral-scanner"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "directories",
  "notify",
@@ -5310,7 +5310,7 @@ dependencies = [
 
 [[package]]
 name = "uncentral-seeder"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -5334,7 +5334,7 @@ dependencies = [
 
 [[package]]
 name = "uncentral-storage"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake3",
  "hex",
@@ -5349,7 +5349,7 @@ dependencies = [
 
 [[package]]
 name = "uncentral-torrent-api"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "thiserror 2.0.21",
  "uncentral-core",
@@ -5358,7 +5358,7 @@ dependencies = [
 
 [[package]]
 name = "uncentral-tray"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5388,7 +5388,7 @@ dependencies = [
 
 [[package]]
 name = "uncentral-updater"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "hex",
  "serde",

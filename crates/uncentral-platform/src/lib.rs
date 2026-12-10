@@ -11,7 +11,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-#[cfg(any(target_os = "macos", all(not(debug_assertions), target_os = "windows")))]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use std::process::Command;
 #[cfg(target_os = "macos")]
 use std::sync::{Mutex, OnceLock};
@@ -636,7 +636,7 @@ pub fn set_launch_at_login(enabled: bool, exe_path: &Path) -> Result<(), Platfor
         }
         fs::create_dir_all(&autostart)?;
         let content = format!(
-            "[Desktop Entry]\nType=Application\nName=Uncentral\nExec={}\nX-GNOME-Autostart-enabled=true\n",
+            "[Desktop Entry]\nType=Application\nName=Uncentral\nExec=\"{}\" --background\nX-GNOME-Autostart-enabled=true\n",
             exe_path.display()
         );
         fs::write(desktop_file, content)?;
@@ -645,7 +645,37 @@ pub fn set_launch_at_login(enabled: bool, exe_path: &Path) -> Result<(), Platfor
 
     #[cfg(target_os = "windows")]
     {
-        let _ = (enabled, exe_path);
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+        if enabled {
+            let value = format!("\"{}\" --background", exe_path.display());
+            let status = Command::new("reg.exe")
+                .creation_flags(CREATE_NO_WINDOW)
+                .args([
+                    "add",
+                    RUN_KEY,
+                    "/v",
+                    "Uncentral",
+                    "/t",
+                    "REG_SZ",
+                    "/d",
+                    &value,
+                    "/f",
+                ])
+                .status()
+                .map_err(|e| PlatformError::AutoStart(e.to_string()))?;
+            if !status.success() {
+                return Err(PlatformError::AutoStart(String::from(
+                    "failed to register Windows login Run key",
+                )));
+            }
+        } else {
+            let _ = Command::new("reg.exe")
+                .creation_flags(CREATE_NO_WINDOW)
+                .args(["delete", RUN_KEY, "/v", "Uncentral", "/f"])
+                .status();
+        }
         Ok(())
     }
 }
