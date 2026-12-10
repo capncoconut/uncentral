@@ -204,13 +204,22 @@ fn collect_publish_files(root: &Path) -> Result<Vec<ModelFile>> {
                 path.display()
             );
         }
+        if !entry.file_type().is_file() {
+            continue;
+        }
         let rel = path
             .strip_prefix(root)
             .context("computing relative path")?
             .to_string_lossy()
             .replace('\\', "/");
-        let name = rel.rsplit('/').next().unwrap_or(&rel);
-        if name == ".DS_Store" || name == "Thumbs.db" || name.starts_with(".git") {
+        // Exclude dotfiles/VCS trees (`.git/...`, `.DS_Store`, `Thumbs.db`, `__pycache__`) at any depth.
+        if rel.split('/').any(|seg| {
+            seg.is_empty()
+                || seg == ".DS_Store"
+                || seg == "Thumbs.db"
+                || seg == "__pycache__"
+                || seg.starts_with(".git")
+        }) {
             continue;
         }
         let meta = std::fs::metadata(path)?;

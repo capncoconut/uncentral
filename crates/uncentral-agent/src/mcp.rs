@@ -164,6 +164,13 @@ pub async fn handle_jsonrpc_value(
     store: &EncryptedStore,
     identity: &mut LocalIdentity,
 ) -> Option<Value> {
+    if !msg.is_object() {
+        return Some(jsonrpc_error(
+            &Value::Null,
+            -32600,
+            "invalid request: expected JSON object",
+        ));
+    }
     let id = msg.get("id").cloned();
     let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
     let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
@@ -326,23 +333,25 @@ async fn read_next_message<R: AsyncBufRead + Unpin>(
     reader: &mut R,
 ) -> Result<Option<(String, bool)>> {
     let mut first_line = String::new();
-    let n = reader.read_line(&mut first_line).await?;
+    let n = read_bounded_line(reader, &mut first_line, MAX_MCP_FRAME_BYTES).await?;
     if n == 0 {
         return Ok(None);
     }
 
-    if first_line
-        .to_ascii_lowercase()
-        .starts_with("content-length:")
-    {
-        let mut content_len: usize = first_line
-            .split_once(':')
-            .and_then(|(_, v)| v.trim().parse().ok())
-            .ok_or_else(|| anyhow::anyhow!("invalid MCP Content-Length header"))?;
+    let first_lower = first_line.to_ascii_lowercase();
+    if first_lower.starts_with("content-length:") || first_lower.starts_with("content-type:") {
+        let mut content_len: Option<usize> = None;
+        if first_lower.starts_with("content-length:") {
+            let parsed: usize = first_line
+                .split_once(':')
+                .and_then(|(_, v)| v.trim().parse().ok())
+                .ok_or_else(|| anyhow::anyhow!("invalid MCP Content-Length header"))?;
+            content_len = Some(parsed);
+        }
         let mut header_count = 1usize;
         loop {
             let mut hdr = String::new();
-            let k = reader.read_line(&mut hdr).await?;
+            let k = read_bounded_line(reader, &mut hdr, 8192).await?;
             if k == 0 || hdr.trim().is_empty() {
                 break;
             }
@@ -351,12 +360,18 @@ async fn read_next_message<R: AsyncBufRead + Unpin>(
                 anyhow::bail!("MCP frame exceeded maximum header count ({MAX_MCP_HEADER_LINES})");
             }
             if hdr.to_ascii_lowercase().starts_with("content-length:") {
-                content_len = hdr
+                if content_len.is_some() {
+                    anyhow::bail!("duplicate MCP Content-Length header");
+                }
+                let parsed: usize = hdr
                     .split_once(':')
                     .and_then(|(_, v)| v.trim().parse().ok())
                     .ok_or_else(|| anyhow::anyhow!("invalid MCP Content-Length header"))?;
+                content_len = Some(parsed);
             }
         }
+        let content_len =
+            content_len.ok_or_else(|| anyhow::anyhow!("missing MCP Content-Length header"))?;
         if content_len > MAX_MCP_FRAME_BYTES {
             anyhow::bail!(
                 "MCP frame Content-Length ({content_len} bytes) exceeds limit ({MAX_MCP_FRAME_BYTES} bytes)"
@@ -369,6 +384,21 @@ async fn read_next_message<R: AsyncBufRead + Unpin>(
     }
 
     Ok(Some((first_line, false)))
+}
+
+async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    out: &mut String,
+    max_bytes: usize,
+) -> Result<usize> {
+    let mut raw = Vec::new();
+    let mut limited = reader.take((max_bytes + 1) as u64);
+    let n = limited.read_until(b'\n', &mut raw).await?;
+    if n > max_bytes {
+        anyhow::bail!("MCP line exceeded maximum allowed size ({max_bytes} bytes)");
+    }
+    *out = String::from_utf8_lossy(&raw).into_owned();
+    Ok(n)
 }
 
 async fn write_message<W: AsyncWrite + Unpin>(

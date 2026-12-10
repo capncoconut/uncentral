@@ -3,6 +3,7 @@
 mod adaptive_model;
 mod agent_model;
 mod cache_writer_model;
+mod deep_audit_model;
 mod mirror_model;
 mod p2p_model;
 mod points_model;
@@ -26,6 +27,9 @@ fn main() {
         Box::new(mirror_model::HfMirrorConcurrentTest),
         Box::new(p2p_model::P2pNatTest),
         Box::new(swarm_model::NativeSwarmTest),
+        Box::new(deep_audit_model::ScannerPublishExfilTest),
+        Box::new(deep_audit_model::BencodeMcpProtoTest),
+        Box::new(deep_audit_model::DiscoveryLeaderboardTest),
     ];
     if let Err(err) = serve_tests(tests) {
         eprintln!("uncentral-tear-models host error: {err}");

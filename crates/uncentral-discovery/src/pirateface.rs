@@ -59,14 +59,52 @@ impl PirateFaceListing {
         Some(HybridInfoHash::v1_only(v1))
     }
 
-    /// Resolves the absolute `.torrent` download URL when published.
+    /// Resolves the absolute `.torrent` download URL when published, strictly enforcing
+    /// same-origin / safe HTTPS rules to block SSRF and URL authority confusion (`@evil`, `//evil`).
     pub fn torrent_url(&self, base_url: &str) -> Option<String> {
-        let rel = self.torrent.as_deref()?;
-        if rel.starts_with("https://") || rel.starts_with("http://") {
-            Some(rel.to_owned())
-        } else {
-            Some(format!("{}{}", base_url.trim_end_matches('/'), rel))
+        let rel = self.torrent.as_deref()?.trim();
+        if rel.is_empty() || rel.chars().any(char::is_whitespace) {
+            return None;
         }
+        let base = Url::parse(base_url).ok()?;
+        let resolved = if rel.starts_with("https://") || rel.starts_with("http://") {
+            Url::parse(rel).ok()?
+        } else if rel.starts_with('/') && !rel.starts_with("//") {
+            base.join(rel).ok()?
+        } else {
+            // Reject scheme-relative (`//evil`), authority-confusion (`@evil`), or arbitrary schemes.
+            return None;
+        };
+
+        if !resolved.username().is_empty() || resolved.password().is_some() {
+            return None;
+        }
+        // Only permit same-origin with `base` OR public HTTPS (never cleartext http:// or internal IPs).
+        if resolved.origin() == base.origin() {
+            if resolved.scheme() == "https" || base.scheme() == "http" {
+                return Some(resolved.to_string());
+            }
+            return None;
+        }
+        if resolved.scheme() != "https" {
+            return None;
+        }
+        match resolved.host()? {
+            url::Host::Ipv4(ip)
+                if ip.is_private()
+                    || ip.is_loopback()
+                    || ip.is_link_local()
+                    || ip.is_unspecified()
+                    || ip.is_multicast()
+                    || ip.is_broadcast() =>
+            {
+                return None;
+            }
+            url::Host::Ipv6(ip) if ip.is_loopback() || ip.is_unspecified() => return None,
+            url::Host::Domain(d) if d.eq_ignore_ascii_case("localhost") => return None,
+            _ => {}
+        }
+        Some(resolved.to_string())
     }
 }
 
@@ -205,6 +243,9 @@ pub async fn lookup_pirateface_listing_at(
     Ok(Some(listing))
 }
 
+/// Maximum `.torrent` metadata download size from Pirate Face (32 MiB) to prevent OOM.
+const MAX_PIRATEFACE_TORRENT_BYTES: usize = 32 * 1024 * 1024;
+
 /// Downloads the official `.torrent` bytes advertised by a [`PirateFaceListing`].
 pub async fn fetch_pirateface_torrent(
     listing: &PirateFaceListing,
@@ -214,11 +255,27 @@ pub async fn fetch_pirateface_torrent(
         return Ok(None);
     };
     let client = build_http_client(network_mode)?;
-    let resp = client.get(&url).send().await?;
+    let mut resp = client.get(&url).send().await?;
     if !resp.status().is_success() {
         return Ok(None);
     }
-    Ok(Some(resp.bytes().await?.to_vec()))
+    if let Some(cl) = resp.content_length()
+        && cl > MAX_PIRATEFACE_TORRENT_BYTES as u64
+    {
+        return Err(DiscoveryError::Transport(format!(
+            "pirateface torrent exceeds maximum size ({cl} bytes)"
+        )));
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if out.len().saturating_add(chunk.len()) > MAX_PIRATEFACE_TORRENT_BYTES {
+            return Err(DiscoveryError::Transport(String::from(
+                "pirateface torrent stream exceeded 32 MiB safety cap",
+            )));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(Some(out))
 }
 
 #[cfg(test)]

@@ -402,8 +402,29 @@ pub fn build_signed_leaderboard_entry(
     entry
 }
 
-/// Verifies an incoming [`LeaderboardEntry`]'s Ed25519 domain signature.
+/// Verifies an incoming [`LeaderboardEntry`]'s Ed25519 domain signature and schema invariants.
 pub fn verify_leaderboard_entry(entry: &LeaderboardEntry) -> bool {
+    if entry.schema_version != 1 {
+        return false;
+    }
+    if entry.node_pubkey_ed25519_hex.len() != 64
+        || !entry
+            .node_pubkey_ed25519_hex
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return false;
+    }
+    if let Some(ref gh) = entry.github_login {
+        if gh.is_empty()
+            || gh.len() > 39
+            || !gh
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return false;
+        }
+    }
     let Ok(pk_vec) = hex::decode(&entry.node_pubkey_ed25519_hex) else {
         return false;
     };
@@ -425,19 +446,24 @@ pub fn verify_leaderboard_entry(entry: &LeaderboardEntry) -> bool {
     .is_ok()
 }
 
-/// Filters out tampered/unsigned entries, deduplicates by node Ed25519 pubkey (keeping each node's
-/// newest submission), and ranks descending by `total_points` then `total_bytes_uploaded`.
+/// Filters out tampered/unsigned entries, deduplicates by canonical lowercase Ed25519 pubkey
+/// (keeping each node's newest submission with deterministic tie-breaking), and ranks descending
+/// by `total_points` then `total_bytes_uploaded`.
 pub fn aggregate_verified_leaderboard(entries: &[LeaderboardEntry]) -> Vec<LeaderboardEntry> {
     let mut latest_by_node: BTreeMap<String, LeaderboardEntry> = BTreeMap::new();
     for entry in entries {
         if !verify_leaderboard_entry(entry) {
             continue;
         }
-        let replace = latest_by_node
-            .get(&entry.node_pubkey_ed25519_hex)
-            .is_none_or(|prev| entry.published_at_unix >= prev.published_at_unix);
+        let key = entry.node_pubkey_ed25519_hex.to_ascii_lowercase();
+        let replace = latest_by_node.get(&key).is_none_or(|prev| {
+            entry.published_at_unix > prev.published_at_unix
+                || (entry.published_at_unix == prev.published_at_unix
+                    && (entry.total_points, entry.total_bytes_uploaded)
+                        > (prev.total_points, prev.total_bytes_uploaded))
+        });
         if replace {
-            latest_by_node.insert(entry.node_pubkey_ed25519_hex.clone(), entry.clone());
+            latest_by_node.insert(key, entry.clone());
         }
     }
     let mut ranked: Vec<LeaderboardEntry> = latest_by_node.into_values().collect();

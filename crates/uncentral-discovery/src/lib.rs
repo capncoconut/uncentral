@@ -105,8 +105,14 @@ impl NostrEvent {
         })
     }
 
-    /// Strictly verifies both the NIP-01 SHA-256 `id` and BIP-340 Schnorr `sig`.
+    /// Strictly verifies both the NIP-01 SHA-256 `id` (strict lowercase hex) and BIP-340 Schnorr `sig`.
     pub fn verify(&self) -> Result<(), DiscoveryError> {
+        if !is_strict_lower_hex(&self.id, 64)
+            || !is_strict_lower_hex(&self.pubkey, 64)
+            || !is_strict_lower_hex(&self.sig, 128)
+        {
+            return Err(DiscoveryError::InvalidSignature);
+        }
         let computed = Self::compute_id(
             &self.pubkey,
             self.created_at,
@@ -115,7 +121,7 @@ impl NostrEvent {
             &self.content,
         )?;
         let expected_id = hex::encode(computed);
-        if !expected_id.eq_ignore_ascii_case(&self.id) {
+        if expected_id != self.id {
             return Err(DiscoveryError::InvalidSignature);
         }
         let pk_bytes = hex::decode(&self.pubkey).map_err(|_| DiscoveryError::InvalidSignature)?;
@@ -275,17 +281,50 @@ pub fn parse_and_verify_nip94_listing(
         total_bytes,
         infohash,
         magnet_uri,
-        web_seed_url: event.tag_value("url").map(str::to_owned),
+        web_seed_url: event.tag_value("url").and_then(sanitize_public_https_url),
         publisher_pubkey: event.pubkey.clone(),
         published_at: event.created_at,
     })
 }
 
-/// Extracts v1/v2 infohashes from any standard or Pirate Face magnet URI.
+fn is_strict_lower_hex(s: &str, expected_len: usize) -> bool {
+    s.len() == expected_len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn sanitize_public_https_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let parsed = Url::parse(trimmed).ok()?;
+    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    match parsed.host()? {
+        url::Host::Ipv4(ip)
+            if ip.is_private()
+                || ip.is_loopback()
+                || ip.is_link_local()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || ip.is_broadcast() =>
+        {
+            return None;
+        }
+        url::Host::Ipv6(ip) if ip.is_loopback() || ip.is_unspecified() => return None,
+        url::Host::Domain(d) if d.eq_ignore_ascii_case("localhost") => return None,
+        _ => {}
+    }
+    Some(parsed.to_string())
+}
+
+/// Extracts v1/v2 infohashes from any standard or Pirate Face magnet URI (`magnet:` scheme only).
 pub fn parse_magnet_infohashes(magnet: &str) -> HybridInfoHash {
     let mut v1 = None;
     let mut v2 = None;
-    if let Ok(url) = Url::parse(magnet) {
+    if let Ok(url) = Url::parse(magnet)
+        && url.scheme() == "magnet"
+    {
         for (k, v) in url.query_pairs() {
             if k == "xt" {
                 if let Some(hex_v1) = v.strip_prefix("urn:btih:") {
@@ -385,7 +424,7 @@ pub async fn fetch_catalog_from_relay(
             continue;
         };
         match arr.first().and_then(serde_json::Value::as_str) {
-            Some("EVENT") => {
+            Some("EVENT") if arr.get(1).and_then(serde_json::Value::as_str) == Some(sub_id) => {
                 if let Some(ev_val) = arr.get(2) {
                     if let Ok(ev) = serde_json::from_value::<NostrEvent>(ev_val.clone()) {
                         match parse_and_verify_nip94_listing(&ev) {
@@ -397,7 +436,9 @@ pub async fn fetch_catalog_from_relay(
                     }
                 }
             }
-            Some("EOSE") => break,
+            Some("EOSE") if arr.get(1).and_then(serde_json::Value::as_str) == Some(sub_id) => {
+                break;
+            }
             _ => {}
         }
     }
@@ -700,7 +741,10 @@ pub async fn fetch_verified_leaderboard_from_relay(
             Ok(Some(Ok(Message::Text(txt)))) => {
                 if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(&txt) {
                     match arr.first().and_then(serde_json::Value::as_str) {
-                        Some("EVENT") => {
+                        Some("EVENT")
+                            if arr.get(1).and_then(serde_json::Value::as_str)
+                                == Some(sub_id.as_str()) =>
+                        {
                             if let Some(ev_val) = arr.get(2)
                                 && let Ok(ev) = serde_json::from_value::<NostrEvent>(ev_val.clone())
                                 && let Ok(entry) = parse_leaderboard_nip78_event(&ev)
@@ -708,7 +752,12 @@ pub async fn fetch_verified_leaderboard_from_relay(
                                 raw_entries.push(entry);
                             }
                         }
-                        Some("EOSE") => break,
+                        Some("EOSE")
+                            if arr.get(1).and_then(serde_json::Value::as_str)
+                                == Some(sub_id.as_str()) =>
+                        {
+                            break;
+                        }
                         _ => {}
                     }
                 }

@@ -18,6 +18,7 @@ uncentral-core = { path = "../../crates/uncentral-core" }
 uncentral-crypto = { path = "../../crates/uncentral-crypto" }
 uncentral-discovery = { path = "../../crates/uncentral-discovery" }
 uncentral-hasher = { path = "../../crates/uncentral-hasher" }
+uncentral-license = { path = "../../crates/uncentral-license" }
 uncentral-storage = { path = "../../crates/uncentral-storage" }
 uncentral-points = { path = "../../crates/uncentral-points" }
 uncentral-adaptive = { path = "../../crates/uncentral-adaptive" }

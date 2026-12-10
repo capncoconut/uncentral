@@ -3206,6 +3206,7 @@ dependencies = [
  "uncentral-crypto",
  "uncentral-discovery",
  "uncentral-hasher",
+ "uncentral-license",
  "uncentral-platform",
  "uncentral-points",
  "uncentral-scanner",

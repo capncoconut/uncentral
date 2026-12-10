@@ -153,11 +153,19 @@ fn decode_at(input: &[u8], pos: usize, depth: u8) -> Result<(BencodeValue, usize
         b'd' => {
             let mut cur = pos + 1;
             let mut map = BTreeMap::new();
+            let mut prev_key: Option<Vec<u8>> = None;
             while *input.get(cur).ok_or(BencodeError::UnexpectedEof)? != b'e' {
                 let (key_val, next) = decode_at(input, cur, depth + 1)?;
                 let BencodeValue::Bytes(key) = key_val else {
                     return Err(BencodeError::InvalidSyntax(cur));
                 };
+                // BEP-3 / BEP-52 require strictly ascending, unique lexicographical raw-byte keys.
+                if let Some(ref prev) = prev_key
+                    && prev >= &key
+                {
+                    return Err(BencodeError::InvalidSyntax(cur));
+                }
+                prev_key = Some(key.clone());
                 let (val, next2) = decode_at(input, next, depth + 1)?;
                 map.insert(key, val);
                 cur = next2;

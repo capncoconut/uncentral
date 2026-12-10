@@ -263,7 +263,7 @@ pub fn scan_huggingface_hub(hub_dir: &Path) -> Vec<DetectedModel> {
         }
 
         for (revision, snap_dir) in rev_dirs {
-            let files = collect_snapshot_files(&snap_dir);
+            let files = collect_snapshot_files(&snap_dir, &repo_dir);
             if is_dataset {
                 if files.is_empty() {
                     continue;
@@ -346,8 +346,11 @@ pub fn scan_huggingface_hub(hub_dir: &Path) -> Vec<DetectedModel> {
     out
 }
 
-fn collect_snapshot_files(snap_dir: &Path) -> Vec<ModelFile> {
+fn collect_snapshot_files(snap_dir: &Path, repo_dir: &Path) -> Vec<ModelFile> {
     let mut files = Vec::new();
+    let Ok(canon_repo) = fs::canonicalize(repo_dir) else {
+        return files;
+    };
     for entry in WalkDir::new(snap_dir)
         .follow_links(false)
         .into_iter()
@@ -365,8 +368,15 @@ fn collect_snapshot_files(snap_dir: &Path) -> Vec<ModelFile> {
             continue;
         }
 
-        // Resolve symlink target to inspect HF blob name (which is the official LFS SHA-256!)
-        let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        // Resolve symlink target to inspect HF blob name (official LFS SHA-256),
+        // strictly confining resolved targets inside `repo_dir` (`models--org--repo/`) so a
+        // malicious snapshot symlink can NEVER exfiltrate external host files into P2P swarms.
+        let Ok(resolved) = fs::canonicalize(path) else {
+            continue;
+        };
+        if !resolved.starts_with(&canon_repo) {
+            continue;
+        }
         let Ok(meta) = fs::metadata(&resolved) else {
             continue;
         };
@@ -411,7 +421,6 @@ struct OllamaLayer {
     #[serde(rename = "mediaType")]
     media_type: String,
     digest: String,
-    size: u64,
 }
 
 /// Scans Ollama OCI manifests (`manifests/<registry>/<ns>/<name>/<tag>`) and maps layers to `blobs/`.
@@ -463,23 +472,44 @@ pub fn scan_ollama_dir(ollama_dir: &Path) -> Vec<DetectedModel> {
 
         let all_layers = manifest.config.into_iter().chain(manifest.layers);
 
+        let Ok(canon_blobs) = fs::canonicalize(&blobs_dir) else {
+            continue;
+        };
         for layer in all_layers {
-            let blob_filename = layer.digest.replace(':', "-");
-            let blob_path = blobs_dir.join(&blob_filename);
-            let Ok(meta) = fs::metadata(&blob_path) else {
+            // Strictly validate OCI digest syntax (`<alg>:<hex>`) so a hostile Ollama manifest
+            // can never traverse out of `blobs/` to exfiltrate arbitrary local files.
+            let Some((alg, hex_digest)) = layer.digest.split_once(':') else {
                 continue;
             };
-            let official_sha256 = layer
-                .digest
-                .strip_prefix("sha256:")
-                .filter(|h| is_sha256_hex(h))
-                .map(str::to_ascii_lowercase);
+            if alg.is_empty()
+                || hex_digest.is_empty()
+                || !alg.bytes().all(|b| b.is_ascii_alphanumeric())
+                || !hex_digest.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                continue;
+            }
+            let blob_filename = format!("{alg}-{hex_digest}");
+            let blob_path = blobs_dir.join(&blob_filename);
+            let Ok(canon_blob) = fs::canonicalize(&blob_path) else {
+                continue;
+            };
+            if !canon_blob.starts_with(&canon_blobs) {
+                continue;
+            }
+            let Ok(meta) = fs::metadata(&canon_blob) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let official_sha256 = (alg == "sha256" && is_sha256_hex(hex_digest))
+                .then(|| hex_digest.to_ascii_lowercase());
 
             if layer.media_type.contains("license") && meta.len() < 256 * 1024 {
-                license_text = fs::read_to_string(&blob_path).ok();
+                license_text = fs::read_to_string(&canon_blob).ok();
             }
             if layer.media_type.contains("image.model") {
-                if let Some(gguf) = parse_gguf_header(&blob_path) {
+                if let Some(gguf) = parse_gguf_header(&canon_blob) {
                     gguf_arch = gguf.architecture;
                     gguf_license = gguf.license;
                 }
@@ -493,8 +523,9 @@ pub fn scan_ollama_dir(ollama_dir: &Path) -> Vec<DetectedModel> {
 
             files.push(ModelFile {
                 relative_path: format!("blobs/{blob_filename}"),
-                disk_path: blob_path,
-                size_bytes: meta.len().max(layer.size),
+                disk_path: canon_blob,
+                // Always trust the real file length on disk, never an untrusted manifest `size`.
+                size_bytes: meta.len(),
                 mtime_ns,
                 official_sha256,
                 blake3_hex: None,
@@ -550,7 +581,7 @@ pub fn scan_loose_or_lmstudio_dir(root: &Path, ecosystem: ModelEcosystem) -> Vec
     for entry in WalkDir::new(root).max_depth(4).into_iter().flatten() {
         let path = entry.path();
         if entry.file_type().is_dir() && path.join("config.json").is_file() {
-            let files = collect_snapshot_files(path);
+            let files = collect_snapshot_files(path, path);
             if has_weight_files(&files) {
                 handled_dirs.insert(path.to_path_buf());
                 let total_bytes: u64 = files.iter().map(|f| f.size_bytes).sum();

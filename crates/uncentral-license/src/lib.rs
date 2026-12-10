@@ -132,21 +132,66 @@ pub fn detect_model_license(root_dir: &Path, metadata_hint: Option<&str>) -> Lic
 }
 
 /// Extracts `license:` from YAML frontmatter (`--- ... ---`) at the top of a Hugging Face README.md.
+/// Supports scalar (`license: apache-2.0`), inline list (`license: [mit, llama3.1]`), and
+/// multi-line YAML lists (`license:\n- mit\n- llama3.1`), joining multi-license lists with `AND`
+/// so dual-licensed repos with any non-permissive license never bypass manual review.
 pub fn extract_readme_frontmatter_license(readme: &str) -> Option<String> {
-    let mut lines = readme.lines();
+    let mut lines = readme.lines().peekable();
     let first = lines.next()?.trim();
     if first != "---" {
         return None;
     }
-    for line in lines {
+    while let Some(line) = lines.next() {
         let trimmed = line.trim();
         if trimmed == "---" || trimmed == "..." {
             break;
         }
         if let Some(rest) = trimmed.strip_prefix("license:") {
-            let val = rest.trim().trim_matches('"').trim_matches('\'');
-            if !val.is_empty() {
-                return Some(val.to_owned());
+            let without_comment = rest.split('#').next().unwrap_or(rest).trim();
+            if without_comment.starts_with('[') && without_comment.ends_with(']') {
+                let inner = &without_comment[1..without_comment.len() - 1];
+                let items: Vec<String> = inner
+                    .split(',')
+                    .map(|s| s.trim().trim_matches('"').trim_matches('\'').to_owned())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if !items.is_empty() {
+                    return Some(items.join(" AND "));
+                }
+            } else if !without_comment.is_empty() {
+                let val = without_comment.trim_matches('"').trim_matches('\'');
+                if !val.is_empty() {
+                    return Some(val.to_owned());
+                }
+            } else {
+                // Multi-line YAML sequence (`- mit`, `- llama3.1`)
+                let mut items = Vec::new();
+                while let Some(&next_line) = lines.peek() {
+                    let nt = next_line.trim();
+                    if nt == "---" || nt == "..." {
+                        break;
+                    }
+                    if let Some(item_raw) = nt.strip_prefix('-') {
+                        lines.next();
+                        let clean = item_raw
+                            .split('#')
+                            .next()
+                            .unwrap_or(item_raw)
+                            .trim()
+                            .trim_matches('"')
+                            .trim_matches('\'');
+                        if !clean.is_empty() {
+                            items.push(clean.to_owned());
+                        }
+                    } else if nt.is_empty() {
+                        lines.next();
+                    } else {
+                        break;
+                    }
+                }
+                if !items.is_empty() {
+                    return Some(items.join(" AND "));
+                }
             }
         }
     }
