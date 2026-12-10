@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
-use controller::{TrayViewModel, UiAction, run_control_plane};
+use controller::{TrayViewModel, UiAction, run_control_plane, tray_visual_state};
 use icons::build_tray_icon;
 use tokio::sync::mpsc;
 use tracing::{error, info};
@@ -90,10 +90,11 @@ impl TrayApp {
         let (menu, id_map) = build_native_menu(&vm);
         self.id_map = id_map;
 
+        let visual_state = tray_visual_state(vm.state);
         if let Some(ref tray) = self.tray_icon {
-            if self.last_icon_state != Some(vm.visual_state) {
-                let _ = tray.set_icon(Some(build_tray_icon(vm.visual_state)));
-                self.last_icon_state = Some(vm.visual_state);
+            if self.last_icon_state != Some(visual_state) {
+                let _ = tray.set_icon(Some(build_tray_icon(visual_state)));
+                self.last_icon_state = Some(visual_state);
             }
             let _ = tray.set_tooltip(Some(&vm.headline));
             tray.set_menu(Some(Box::new(menu)));
@@ -101,12 +102,12 @@ impl TrayApp {
             match TrayIconBuilder::new()
                 .with_menu(Box::new(menu))
                 .with_tooltip(&vm.headline)
-                .with_icon(build_tray_icon(vm.visual_state))
+                .with_icon(build_tray_icon(visual_state))
                 .build()
             {
                 Ok(t) => {
                     self.tray_icon = Some(t);
-                    self.last_icon_state = Some(vm.visual_state);
+                    self.last_icon_state = Some(visual_state);
                 }
                 Err(err) => error!(error = %err, "failed to create native system tray icon"),
             }

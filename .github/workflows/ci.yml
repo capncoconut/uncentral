@@ -106,6 +106,7 @@ jobs:
             scanner-publish-exfil \
             bencode-mcp-protocol \
             discovery-leaderboard-integrity \
-            openface-interop; do
+            openface-interop \
+            daemon-control; do
             "$TEAR" test --host "$BIN" --test "$t" --fixed --runs 50
           done

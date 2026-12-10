@@ -1012,3 +1012,386 @@ impl Test for OpenFaceInteropTest {
         Ok(())
     }
 }
+
+// =============================================================================
+// Model 5: uncentral-daemon Epoch Accounting, Zero-PII Snapshots & Query Resolution
+// =============================================================================
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum DaemonControlAction {
+    RecordDayTick { delta_mib: u64, seeders: u32 },
+    RecordNightTick { delta_mib: u64, seeders: u32 },
+    SimulateSeederRestart,
+    PanicClear,
+    DrainEpoch,
+    CheckZeroPiiSnapshot,
+    CheckResolveModelQueries,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DaemonControlReply {
+    pub bytes_uploaded: u64,
+    pub night_bytes_uploaded: u64,
+    pub available_ms: u64,
+    pub estimated_seeders: u32,
+    pub sample_count: usize,
+    pub ok: bool,
+}
+
+pub struct DaemonControlApp {
+    tracker: uncentral_daemon::EpochMetricTracker,
+    seeder_counter: u64,
+    model: uncentral_core::DetectedModel,
+    corrupted_model: uncentral_core::DetectedModel,
+}
+
+pub struct DaemonControlHost;
+
+impl Host for DaemonControlHost {
+    type App = DaemonControlApp;
+    type Action = DaemonControlAction;
+    type Reply = DaemonControlReply;
+    type Snap = ();
+
+    fn open(&self, _ctx: &HostCtx) -> Result<DaemonControlApp, Failure> {
+        let ih = uncentral_core::HybridInfoHash {
+            v1: None,
+            v2: Some(uncentral_core::InfoHashV2::from_bytes([0x55; 32])),
+        };
+        let ih2 = uncentral_core::HybridInfoHash {
+            v1: None,
+            v2: Some(uncentral_core::InfoHashV2::from_bytes([0x66; 32])),
+        };
+        let model = uncentral_core::DetectedModel {
+            id: String::from("hf:Qwen/Qwen3-0.6B-FP8@main"),
+            display_name: String::from("Qwen3-0.6B-FP8"),
+            hf_repo_id: Some(String::from("Qwen/Qwen3-0.6B-FP8")),
+            hf_revision: Some(String::from("main")),
+            architecture: None,
+            ecosystem: uncentral_core::ModelEcosystem::HuggingFace,
+            root_path: std::path::PathBuf::from(
+                "/var/private/secret-owner/.cache/huggingface/hub/qwen",
+            ),
+            files: Vec::new(),
+            total_bytes: 1_078_885_538,
+            license: uncentral_core::LicensePolicy::AutoSeedPermissive {
+                spdx_id: String::from("Apache-2.0"),
+            },
+            verification: uncentral_core::VerificationStatus::VerifiedOfficial {
+                verified_files: 1,
+            },
+            infohash: Some(ih),
+            web_seed_url: None,
+            seeding_enabled: true,
+        };
+        let corrupted_model = uncentral_core::DetectedModel {
+            id: String::from("hf-dataset:evil/poison@main"),
+            display_name: String::from("dataset:evil/poison"),
+            hf_repo_id: Some(String::from("evil/poison")),
+            hf_revision: Some(String::from("main")),
+            architecture: None,
+            ecosystem: uncentral_core::ModelEcosystem::HuggingFaceDataset,
+            root_path: std::path::PathBuf::from("/home/secret-owner/poison"),
+            files: Vec::new(),
+            total_bytes: 4096,
+            license: uncentral_core::LicensePolicy::AutoSeedPermissive {
+                spdx_id: String::from("MIT"),
+            },
+            verification: uncentral_core::VerificationStatus::Mismatch {
+                file: String::from("loader.py"),
+                reason: String::from("blocked"),
+            },
+            infohash: Some(ih2),
+            web_seed_url: None,
+            seeding_enabled: true,
+        };
+        Ok(DaemonControlApp {
+            tracker: uncentral_daemon::EpochMetricTracker::default(),
+            seeder_counter: 0,
+            model,
+            corrupted_model,
+        })
+    }
+
+    fn act(
+        &self,
+        app: &mut DaemonControlApp,
+        action: DaemonControlAction,
+        _ctx: &HostCtx,
+    ) -> Result<DaemonControlReply, Failure> {
+        let rep = match action {
+            DaemonControlAction::RecordDayTick { delta_mib, seeders }
+            | DaemonControlAction::RecordNightTick { delta_mib, seeders } => {
+                let is_night = matches!(action, DaemonControlAction::RecordNightTick { .. });
+                let delta_bytes = delta_mib.saturating_mul(1_048_576);
+                app.seeder_counter = app.seeder_counter.saturating_add(delta_bytes);
+                let observed = app.tracker.record_tick(
+                    &[uncentral_ipc::TorrentSwarmMetric {
+                        model_id: app.model.id.clone(),
+                        infohash_canonical: app.model.infohash.unwrap().canonical_id(),
+                        uploaded_bytes: app.seeder_counter,
+                        upload_bps: 4_000_000,
+                        connected_peers: 2,
+                        estimated_seeders: seeders,
+                        super_seeding: true,
+                    }],
+                    20_000,
+                    is_night,
+                );
+                DaemonControlReply {
+                    bytes_uploaded: observed,
+                    night_bytes_uploaded: if is_night { observed } else { 0 },
+                    available_ms: 20_000,
+                    estimated_seeders: seeders.max(1),
+                    sample_count: 1,
+                    ok: observed == delta_bytes,
+                }
+            }
+            DaemonControlAction::SimulateSeederRestart => {
+                app.seeder_counter = 0;
+                app.tracker.reset_seeder_baselines();
+                DaemonControlReply {
+                    bytes_uploaded: 0,
+                    night_bytes_uploaded: 0,
+                    available_ms: 0,
+                    estimated_seeders: 1,
+                    sample_count: 0,
+                    ok: true,
+                }
+            }
+            DaemonControlAction::PanicClear => {
+                app.seeder_counter = 0;
+                app.tracker.clear_all();
+                DaemonControlReply {
+                    bytes_uploaded: 0,
+                    night_bytes_uploaded: 0,
+                    available_ms: 0,
+                    estimated_seeders: 1,
+                    sample_count: 0,
+                    ok: true,
+                }
+            }
+            DaemonControlAction::DrainEpoch => {
+                let samples = app
+                    .tracker
+                    .drain_epoch_samples(&[app.model.clone(), app.corrupted_model.clone()]);
+                if let Some(s) = samples.first() {
+                    DaemonControlReply {
+                        bytes_uploaded: s.bytes_uploaded,
+                        night_bytes_uploaded: s.night_bytes_uploaded,
+                        available_ms: s.available_ms,
+                        estimated_seeders: s.estimated_seeders,
+                        sample_count: samples.len(),
+                        ok: s.night_bytes_uploaded <= s.bytes_uploaded
+                            && s.available_ms <= 3_600_000
+                            && s.estimated_seeders >= 1,
+                    }
+                } else {
+                    DaemonControlReply {
+                        bytes_uploaded: 0,
+                        night_bytes_uploaded: 0,
+                        available_ms: 0,
+                        estimated_seeders: 1,
+                        sample_count: 0,
+                        ok: true,
+                    }
+                }
+            }
+            DaemonControlAction::CheckZeroPiiSnapshot => {
+                let vm = uncentral_daemon::DaemonViewModel {
+                    models: vec![app.model.clone(), app.corrupted_model.clone()],
+                    ..Default::default()
+                };
+                let json = vm.to_desktop_snapshot_json();
+                let no_pii = !json.contains("/var/private/")
+                    && !json.contains("/home/")
+                    && !json.contains("secret-owner");
+                DaemonControlReply {
+                    bytes_uploaded: 0,
+                    night_bytes_uploaded: 0,
+                    available_ms: 0,
+                    estimated_seeders: 1,
+                    sample_count: vm.models.len(),
+                    ok: no_pii,
+                }
+            }
+            DaemonControlAction::CheckResolveModelQueries => {
+                let list = [app.model.clone(), app.corrupted_model.clone()];
+                let ok = uncentral_daemon::resolve_model_index(&list, "Qwen/Qwen3-0.6B-FP8")
+                    == Ok(0)
+                    && uncentral_daemon::resolve_model_index(&list, "qwen3") == Ok(0)
+                    && uncentral_daemon::resolve_model_index(&list, "evil/poison") == Ok(1)
+                    && uncentral_daemon::resolve_model_index(&list, "hf").is_err()
+                    && uncentral_daemon::resolve_model_index(&list, "   ").is_err();
+                DaemonControlReply {
+                    bytes_uploaded: 0,
+                    night_bytes_uploaded: 0,
+                    available_ms: 0,
+                    estimated_seeders: 1,
+                    sample_count: 2,
+                    ok,
+                }
+            }
+        };
+        Ok(rep)
+    }
+}
+
+#[derive(Default, Clone, Debug, Serialize)]
+pub struct DaemonControlState {
+    expected_bytes: u64,
+    expected_night: u64,
+    expected_avail_ms: u64,
+    expected_seeders: u32,
+}
+
+pub struct DaemonControlTest;
+
+impl Test for DaemonControlTest {
+    type State = DaemonControlState;
+    type Action = DaemonControlAction;
+
+    fn info(&self) -> TestInfo {
+        TestInfo {
+            id: "daemon-control".to_owned(),
+            description: Some(
+                "Stateful uncentral-daemon epoch byte/night/rarity accounting, seeder restart safety, Panic wipe, and zero-PII snapshots"
+                    .to_owned(),
+            ),
+            max_steps: Some(12),
+            bug: None,
+            services: None,
+            hosts: vec!["daemon".to_owned()],
+            concurrency: None,
+            allow_pending: None,
+            processes: None,
+        }
+    }
+
+    fn hosts(&self) -> Hosts {
+        Hosts::new().host("daemon", DaemonControlHost)
+    }
+
+    fn state(&self) -> DaemonControlState {
+        DaemonControlState {
+            expected_bytes: 0,
+            expected_night: 0,
+            expected_avail_ms: 0,
+            expected_seeders: 1,
+        }
+    }
+
+    fn choices(&self, _w: &World<'_, DaemonControlState>) -> Vec<Choice<DaemonControlAction>> {
+        vec![
+            Choice::exact(DaemonControlAction::RecordDayTick {
+                delta_mib: 64,
+                seeders: 3,
+            }),
+            Choice::exact(DaemonControlAction::RecordNightTick {
+                delta_mib: 128,
+                seeders: 0,
+            }),
+            Choice::exact(DaemonControlAction::SimulateSeederRestart),
+            Choice::exact(DaemonControlAction::PanicClear),
+            Choice::exact(DaemonControlAction::DrainEpoch),
+            Choice::exact(DaemonControlAction::CheckZeroPiiSnapshot),
+            Choice::exact(DaemonControlAction::CheckResolveModelQueries),
+        ]
+    }
+
+    fn act(
+        &self,
+        w: &mut World<'_, DaemonControlState>,
+        action: DaemonControlAction,
+    ) -> Result<(), Failure> {
+        w.send("daemon", action);
+        Ok(())
+    }
+
+    fn reply(
+        &self,
+        w: &mut World<'_, DaemonControlState>,
+        sent: &Sent,
+        reply: Value,
+    ) -> Result<(), Failure> {
+        let rep: DaemonControlReply = serde_json::from_value(reply)
+            .map_err(|e| Failure::assert("decode-daemon-reply", e.to_string()))?;
+        let action: DaemonControlAction = serde_json::from_value(sent.action.clone())
+            .map_err(|e| Failure::assert("decode-daemon-action", e.to_string()))?;
+
+        match action {
+            DaemonControlAction::RecordDayTick { delta_mib, seeders } => {
+                expect_eq!("day-tick-exact-delta", rep.ok, true);
+                let b = delta_mib.saturating_mul(1_048_576);
+                w.state.expected_bytes = w.state.expected_bytes.saturating_add(b);
+                w.state.expected_avail_ms = w
+                    .state
+                    .expected_avail_ms
+                    .saturating_add(20_000)
+                    .min(3_600_000);
+                w.state.expected_seeders = seeders.max(1);
+            }
+            DaemonControlAction::RecordNightTick { delta_mib, seeders } => {
+                expect_eq!("night-tick-exact-delta", rep.ok, true);
+                let b = delta_mib.saturating_mul(1_048_576);
+                w.state.expected_bytes = w.state.expected_bytes.saturating_add(b);
+                w.state.expected_night = w.state.expected_night.saturating_add(b);
+                w.state.expected_avail_ms = w
+                    .state
+                    .expected_avail_ms
+                    .saturating_add(20_000)
+                    .min(3_600_000);
+                w.state.expected_seeders = seeders.max(1);
+            }
+            DaemonControlAction::SimulateSeederRestart => {
+                expect_eq!("seeder-restart-ok", rep.ok, true);
+            }
+            DaemonControlAction::PanicClear => {
+                expect_eq!("panic-clear-ok", rep.ok, true);
+                w.state.expected_bytes = 0;
+                w.state.expected_night = 0;
+                w.state.expected_avail_ms = 0;
+                w.state.expected_seeders = 1;
+            }
+            DaemonControlAction::DrainEpoch => {
+                expect_eq!("drain-invariants-ok", rep.ok, true);
+                if w.state.expected_bytes == 0 && w.state.expected_avail_ms == 0 {
+                    expect_eq!("empty-epoch-no-samples", rep.sample_count, 0);
+                } else {
+                    // Corrupted model must ALWAYS be excluded, leaving exactly 1 sample.
+                    expect_eq!("corrupted-excluded-one-sample", rep.sample_count, 1);
+                    expect_eq!(
+                        "epoch-bytes-match",
+                        rep.bytes_uploaded,
+                        w.state.expected_bytes
+                    );
+                    expect_eq!(
+                        "epoch-night-bytes-match",
+                        rep.night_bytes_uploaded,
+                        w.state.expected_night
+                    );
+                    expect_eq!(
+                        "epoch-avail-ms-match",
+                        rep.available_ms,
+                        w.state.expected_avail_ms
+                    );
+                    expect_eq!(
+                        "epoch-seeders-match",
+                        rep.estimated_seeders,
+                        w.state.expected_seeders.max(1)
+                    );
+                }
+                w.state.expected_bytes = 0;
+                w.state.expected_night = 0;
+                w.state.expected_avail_ms = 0;
+            }
+            DaemonControlAction::CheckZeroPiiSnapshot => {
+                expect_eq!("daemon-snapshot-zero-pii", rep.ok, true);
+            }
+            DaemonControlAction::CheckResolveModelQueries => {
+                expect_eq!("daemon-resolve-model-queries", rep.ok, true);
+            }
+        }
+        Ok(())
+    }
+}

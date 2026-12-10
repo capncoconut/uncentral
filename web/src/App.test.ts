@@ -267,3 +267,71 @@ test("native desktop mode renders live telemetry, dataset quarantine reasons, an
   delete window.ipc;
   delete window.__uncentralLatestSnapshot;
 });
+
+test("catalog surfaces OpenFace pinned-witness endangered datasets with one-click rescue install", async () => {
+  const user = userEvent.setup();
+  const sent: string[] = [];
+  window.ipc = {
+    postMessage: (msg: string) => {
+      sent.push(msg);
+    },
+  };
+  window.__uncentralLatestSnapshot = {
+    headline: "Uncentral · Sharing 0 models · 0 B this month",
+    adaptiveReason: "AC power · balanced",
+    identityFingerprint: "a1b2c3d4e5f6",
+    pointsTotal: 0,
+    streakDays: 0,
+    sharedBytesMonth: 0,
+    sharingEnabled: true,
+    strength: "balanced",
+    stealthMode: false,
+    panicActive: false,
+    scanning: false,
+    models: [],
+    activeDownloads: [],
+    endangeredOpenFace: [
+      {
+        repoId: "open-thoughts/OpenThoughts3-1.2M",
+        repoType: "dataset",
+        revision: "abcdef123456",
+        sizeBytes: 28_200_000_000,
+        license: "apache-2.0",
+        seederCount: 0,
+        health: "endangered",
+        verifiedWitnesses: 1,
+        infohashV2: "a".repeat(64),
+        magnetUri: `magnet:?xt=urn:btmh:1220${"a".repeat(64)}`,
+        webSeedUrl: "https://openface.co/ws/dataset/open-thoughts/OpenThoughts3-1.2M/abcdef123456/",
+        summary: "Open reasoning dataset verified by pinned OpenFace witness.",
+      },
+    ],
+  };
+
+  render(App, {
+    initialTab: "catalog",
+    nativeMode: true,
+    connectRelays: false,
+  });
+
+  expect(await screen.findByText("open-thoughts/OpenThoughts3-1.2M")).toBeTruthy();
+  expect(screen.getByText("OpenFace Witness")).toBeTruthy();
+  expect(screen.getByText(/Endangered · 0 seeders/i)).toBeTruthy();
+  expect(screen.getByText("Dataset")).toBeTruthy();
+
+  await user.click(screen.getByRole("button", { name: "Install & rescue" }));
+
+  const parsed = sent.map((s) => JSON.parse(s));
+  expect(
+    parsed.some(
+      (msg) =>
+        msg.type === "download" &&
+        msg.repo_id === "open-thoughts/OpenThoughts3-1.2M" &&
+        msg.is_dataset === true &&
+        msg.rev === "abcdef123456"
+    )
+  ).toBe(true);
+
+  delete window.ipc;
+  delete window.__uncentralLatestSnapshot;
+});
