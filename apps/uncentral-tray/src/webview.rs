@@ -51,9 +51,12 @@ enum InboundWebMessage {
 }
 
 /// Native desktop window hosting the embedded Uncentral WebView.
+///
+/// Field drop order matters on macOS: `webview` must drop before `window` so `WKWebView`
+/// detaches from its superview and removes its script message handler before `NSWindow` closes.
 pub struct DesktopWindow {
-    window: Window,
     webview: WebView,
+    window: Window,
 }
 
 impl DesktopWindow {
@@ -80,7 +83,7 @@ impl DesktopWindow {
             .context("creating native Uncentral window")?;
 
         let ipc_proxy = proxy.clone();
-        let webview = WebViewBuilder::new()
+        let builder = WebViewBuilder::new()
             .with_background_color((11, 13, 17, 255))
             .with_custom_protocol(String::from("uncentral"), |_id, req| {
                 let path = req.uri().path();
@@ -176,15 +179,36 @@ impl DesktopWindow {
                     }
                 }
             })
-            .with_url("uncentral://localhost/")
+            .with_url("uncentral://localhost/");
+
+        // On macOS, `wry::WebViewBuilder::build` replaces `NSWindow.contentView` with
+        // `WryWebViewParent`, breaking `winit 0.30`'s unchecked cast of `contentView` to
+        // `WinitView` (crashing with SIGSEGV/SIGBUS on `windowDidResignKey:`). Mounting as a
+        // child subview keeps `WinitView` intact as the window's content view.
+        #[cfg(target_os = "macos")]
+        let webview = {
+            use wry::Rect;
+            use wry::dpi::{PhysicalPosition, Size};
+            builder
+                .with_bounds(Rect {
+                    position: PhysicalPosition::new(0, 0).into(),
+                    size: Size::Physical(window.inner_size()),
+                })
+                .build_as_child(&window)
+                .context("mounting native macOS child WebView")?
+        };
+        #[cfg(not(target_os = "macos"))]
+        let webview = builder
             .build(&window)
             .context("mounting native OS WebView")?;
 
         if visible {
             window.focus_window();
+            #[cfg(target_os = "macos")]
+            let _ = webview.focus();
         }
 
-        Ok(Self { window, webview })
+        Ok(Self { webview, window })
     }
 
     pub fn id(&self) -> WindowId {
@@ -195,11 +219,16 @@ impl DesktopWindow {
         self.window.set_visible(true);
         self.window.set_minimized(false);
         self.window.focus_window();
+        #[cfg(target_os = "macos")]
+        let _ = self.webview.focus();
     }
 
-    #[cfg_attr(not(target_os = "linux"), allow(clippy::unused_self))]
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "linux")),
+        allow(clippy::unused_self)
+    )]
     pub fn handle_resize(&self, size: PhysicalSize<u32>) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             use wry::Rect;
             use wry::dpi::{PhysicalPosition, Size};
@@ -208,7 +237,7 @@ impl DesktopWindow {
                 size: Size::Physical(size),
             });
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
             let _ = size;
         }
