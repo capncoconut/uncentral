@@ -4,6 +4,8 @@ Setup-free, anonymous-first peer-to-peer seeding and fetching for open-weight AI
 
 Uncentral detects models already cached by Hugging Face Hub, Ollama, LM Studio, and MLX, verifies official SHA-256 digests, auto-seeds clearly permissive SPDX licenses (keeping restricted models manual-only), and transfers weights over **Pirate Face-compatible hybrid BitTorrent v2/v1** swarms with **Hugging Face BEP-19 web seeds**.
 
+![Uncentral live transfers and seeding overview](docs/screenshots/transfers-dark.png)
+
 ## Install
 
 Download packaged apps from [GitHub Releases](https://github.com/wrong-nebula/uncentral/releases/latest):
@@ -13,6 +15,27 @@ Download packaged apps from [GitHub Releases](https://github.com/wrong-nebula/un
 | **macOS** (Apple Silicon & Intel) | `Uncentral-*-macos-{arm64,x86_64}.dmg` | Native menu bar app + built-in desktop UI (`WKWebView`) + `uncentral-ctl` |
 | **Windows** (x64) | `Uncentral-*-windows-x64.msi` · `*-portable.zip` | Native system tray app + built-in desktop UI (`WebView2`) + CLI |
 | **Linux** (x86_64) | `Uncentral-*-linux-x86_64.AppImage` · `uncentral_*_amd64.deb` | System tray app + built-in desktop UI (`WebKitGTK`), `.desktop`, and systemd unit |
+
+## Interface
+
+<table>
+  <tr>
+    <td width="50%">
+      <img src="docs/screenshots/catalog-dark.png" alt="Decentralized Nostr NIP-94 model catalog" />
+      <p align="center"><sub>Decentralized Nostr NIP-94 catalog &amp; SHA-256 verification</sub></p>
+    </td>
+    <td width="50%">
+      <img src="docs/screenshots/node-controls-light.png" alt="Adaptive node controls and Stealth mode (light theme)" />
+      <p align="center"><sub>Adaptive controls, Stealth mode &amp; Emergency stop (light theme)</sub></p>
+    </td>
+  </tr>
+  <tr>
+    <td colspan="2">
+      <img src="docs/screenshots/agent-setup-dark.png" alt="Connect AI agents via MCP and CLI" />
+      <p align="center"><sub>One-click AI agent setup (Pi, OMP, Hermes, OpenCode, OpenClaw, Grok Build, Codex, Claude Code, Cursor)</sub></p>
+    </td>
+  </tr>
+</table>
 
 ## Quick Start (CLI & AI Agents)
 
