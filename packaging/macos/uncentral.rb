@@ -1,7 +1,7 @@
 cask "uncentral" do
   arch arm: "arm64", intel: "x86_64"
 
-  version "0.1.1"
+  version "0.1.2"
   sha256 arm:   :no_check,
          intel: :no_check
 
