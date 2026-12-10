@@ -714,6 +714,7 @@ pub async fn run_control_plane(
     let mut panic_active = false;
     let mut models: Vec<DetectedModel> = Vec::new();
     let mut scanning = true;
+    let mut rescan_pending = false;
     let mut live_swarm = LiveSwarmState::default();
 
     let mut seeder: Option<ManagedSeeder> = if options.disable_seeder {
@@ -823,6 +824,19 @@ pub async fn run_control_plane(
                             if let Ok(Some(override_val)) = store.get_model_seeding_override(&m.id) {
                                 m.seeding_enabled = override_val;
                             }
+                            // Preserve already-hashed infohash & verification status across rescans
+                            // until the new pass finishes updating each slot.
+                            if let Some(prev) = models.iter().find(|p| p.id == m.id)
+                                && prev.total_bytes == m.total_bytes
+                                && prev.files.len() == m.files.len()
+                            {
+                                if m.infohash.is_none() {
+                                    m.infohash = prev.infohash;
+                                }
+                                if matches!(m.verification, VerificationStatus::Pending) {
+                                    m.verification = prev.verification.clone();
+                                }
+                            }
                         }
                         models = discovered;
                     }
@@ -896,8 +910,21 @@ pub async fn run_control_plane(
                         }
                     }
                     IndexUpdate::Finished => {
-                        scanning = false;
                         info!(count = models.len(), "completed background model indexing");
+                        if rescan_pending {
+                            rescan_pending = false;
+                            scanning = true;
+                            let r = ScanRoots::discover_default(&effective_extra_dirs);
+                            spawn_background_scan(
+                                r,
+                                paths.db_path.clone(),
+                                master_key.clone(),
+                                config.clone(),
+                                index_tx.clone(),
+                            );
+                        } else {
+                            scanning = false;
+                        }
                     }
                 }
                 if update_view(
@@ -953,15 +980,19 @@ pub async fn run_control_plane(
                     job.message = dl_update.message;
                 }
                 if should_rescan {
-                    scanning = true;
-                    let r = ScanRoots::discover_default(&effective_extra_dirs);
-                    spawn_background_scan(
-                        r,
-                        paths.db_path.clone(),
-                        master_key.clone(),
-                        config.clone(),
-                        index_tx.clone(),
-                    );
+                    if scanning {
+                        rescan_pending = true;
+                    } else {
+                        scanning = true;
+                        let r = ScanRoots::discover_default(&effective_extra_dirs);
+                        spawn_background_scan(
+                            r,
+                            paths.db_path.clone(),
+                            master_key.clone(),
+                            config.clone(),
+                            index_tx.clone(),
+                        );
+                    }
                 }
                 if update_view(
                     &view_state,
@@ -1285,26 +1316,34 @@ pub async fn run_control_plane(
                         ));
                     }
                     ControlAction::RescanNow => {
-                        scanning = true;
-                        let r = ScanRoots::discover_default(&effective_extra_dirs);
-                        spawn_background_scan(
-                            r,
-                            paths.db_path.clone(),
-                            master_key.clone(),
-                            config.clone(),
-                            index_tx.clone(),
-                        );
                         if !options.disable_seeder {
                             spawn_openface_endangered_refresh(
                                 config.network_mode.clone(),
                                 endangered_tx.clone(),
                             );
                         }
-                        reply_msg = Ok(String::from("Triggered local model rescan"));
+                        if scanning {
+                            rescan_pending = true;
+                            reply_msg = Ok(String::from(
+                                "Scan already in progress; queued follow-up rescan",
+                            ));
+                        } else {
+                            scanning = true;
+                            let r = ScanRoots::discover_default(&effective_extra_dirs);
+                            spawn_background_scan(
+                                r,
+                                paths.db_path.clone(),
+                                master_key.clone(),
+                                config.clone(),
+                                index_tx.clone(),
+                            );
+                            reply_msg = Ok(String::from("Triggered local model rescan"));
+                        }
                     }
                     ControlAction::PanicStop { rotate_identity } => {
                         warn!("PANIC MODE triggered");
                         panic_active = true;
+                        rescan_pending = false;
                         config.master_seeding_enabled = false;
                         live_swarm = LiveSwarmState::default();
                         epoch_tracker.clear_all();
@@ -1390,32 +1429,38 @@ pub async fn run_control_plane(
                 }
             }
             Some(()) = fs_rx.recv() => {
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                // Coalesce bursty FS events (e.g. active model downloads) and enforce single-flight
+                // scanning so overlapping background scans can never exhaust file descriptors.
+                tokio::time::sleep(Duration::from_secs(3)).await;
                 while fs_rx.try_recv().is_ok() {}
-                scanning = true;
-                let r = ScanRoots::discover_default(&effective_extra_dirs);
-                spawn_background_scan(
-                    r,
-                    paths.db_path.clone(),
-                    master_key.clone(),
-                    config.clone(),
-                    index_tx.clone(),
-                );
-                if update_view(
-                    &view_state,
-                    &config,
-                    &models,
-                    &points,
-                    signed_proofs_count,
-                    &identity,
-                    &last_budget,
-                    &live_swarm,
-                    seeder.is_some(),
-                    mirror_endpoint.as_deref(),
-                    panic_active,
-                    scanning,
-                ) {
-                    notify_ui();
+                if scanning {
+                    rescan_pending = true;
+                } else {
+                    scanning = true;
+                    let r = ScanRoots::discover_default(&effective_extra_dirs);
+                    spawn_background_scan(
+                        r,
+                        paths.db_path.clone(),
+                        master_key.clone(),
+                        config.clone(),
+                        index_tx.clone(),
+                    );
+                    if update_view(
+                        &view_state,
+                        &config,
+                        &models,
+                        &points,
+                        signed_proofs_count,
+                        &identity,
+                        &last_budget,
+                        &live_swarm,
+                        seeder.is_some(),
+                        mirror_endpoint.as_deref(),
+                        panic_active,
+                        scanning,
+                    ) {
+                        notify_ui();
+                    }
                 }
             }
             _ = adaptive_tick.tick() => {
@@ -1969,7 +2014,7 @@ fn spawn_background_scan(
     tx: mpsc::Sender<IndexUpdate>,
 ) {
     tokio::spawn(async move {
-        let discovered = scan_all_async(roots).await;
+        let mut discovered = scan_all_async(roots).await;
         if tx
             .send(IndexUpdate::Discovered(discovered.clone()))
             .await
@@ -1977,6 +2022,10 @@ fn spawn_background_scan(
         {
             return;
         }
+
+        // Index smallest models first so quick models start seeding within seconds instead of
+        // waiting behind multi-hundred-GB weights on spinning disks.
+        discovered.sort_by_key(|m| m.total_bytes);
 
         for mut m in discovered {
             if let (Some(repo), Some(rev)) = (m.hf_repo_id.as_deref(), m.hf_revision.as_deref()) {
