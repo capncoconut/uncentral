@@ -2,7 +2,7 @@
 
 Setup-free, anonymous-first peer-to-peer seeding and fetching for open-weight AI models.
 
-Uncentral detects models already cached by Hugging Face Hub, Ollama, LM Studio, and MLX, verifies official SHA-256 digests, auto-seeds clearly permissive SPDX licenses (keeping restricted models manual-only), and transfers weights over **Pirate Face-compatible hybrid BitTorrent v2/v1** swarms with **Hugging Face BEP-19 web seeds**.
+Uncentral detects models already cached by Hugging Face Hub, Ollama, LM Studio, and MLX, verifies official SHA-256 digests, auto-seeds clearly permissive SPDX licenses (keeping restricted models manual-only), publishes and discovers decentralized model listings over **Nostr (NIP-94)**, and transfers weights over **Pirate Face-compatible hybrid BitTorrent v2/v1** swarms with **Hugging Face BEP-19 web seeds**.
 
 ![Uncentral live transfers and seeding overview](docs/screenshots/transfers-dark.png)
 
