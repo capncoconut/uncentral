@@ -13,10 +13,7 @@ use uncentral_platform::AppPaths;
 const DEFAULT_IPC_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Sends a single [`DaemonRequest`] to the running local Uncentral daemon and awaits its reply.
-pub async fn send_daemon_request(
-    paths: &AppPaths,
-    req: &DaemonRequest,
-) -> Result<DaemonResponse> {
+pub async fn send_daemon_request(paths: &AppPaths, req: &DaemonRequest) -> Result<DaemonResponse> {
     send_daemon_request_with_timeout(paths, req, DEFAULT_IPC_TIMEOUT).await
 }
 
@@ -30,12 +27,14 @@ pub async fn send_daemon_request_with_timeout(
     {
         let sock = default_daemon_socket_path(&paths.runtime_dir);
         let fut = async {
-            let mut stream = tokio::net::UnixStream::connect(&sock).await.with_context(|| {
-                format!(
-                    "Uncentral daemon is not running (failed to connect to {})",
-                    sock.display()
-                )
-            })?;
+            let mut stream = tokio::net::UnixStream::connect(&sock)
+                .await
+                .with_context(|| {
+                    format!(
+                        "Uncentral daemon is not running (failed to connect to {})",
+                        sock.display()
+                    )
+                })?;
             uncentral_ipc::unix_transport::verify_peer_same_uid(&stream)
                 .context("refusing daemon IPC connection to mismatched UID")?;
             write_frame(&mut stream, req).await?;
@@ -84,12 +83,8 @@ pub async fn send_daemon_request_with_timeout(
 
 /// Checks whether a live Uncentral daemon is reachable, returning `(pid, uptime_secs)`.
 pub async fn probe_daemon(paths: &AppPaths) -> Option<(u32, u64)> {
-    match send_daemon_request_with_timeout(
-        paths,
-        &DaemonRequest::Ping,
-        Duration::from_millis(800),
-    )
-    .await
+    match send_daemon_request_with_timeout(paths, &DaemonRequest::Ping, Duration::from_millis(800))
+        .await
     {
         Ok(DaemonResponse::Pong { pid, uptime_secs }) => Some((pid, uptime_secs)),
         _ => None,
