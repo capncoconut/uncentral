@@ -36,9 +36,9 @@ for bin in uncentral uncentral-seeder uncentral-ctl; do
   chmod 755 "$APP_BUNDLE/Contents/MacOS/${bin}"
 done
 
-# Stamp requested version into Info.plist
-sed "s/<string>0.1.0<\/string>/<string>${VERSION}<\/string>/g" \
-  packaging/macos/Info.plist > "$APP_BUNDLE/Contents/Info.plist"
+# Stamp requested version cleanly into Info.plist via plutil
+cp packaging/macos/Info.plist "$APP_BUNDLE/Contents/Info.plist"
+plutil -replace CFBundleShortVersionString -string "${VERSION}" "$APP_BUNDLE/Contents/Info.plist"
 
 cp packaging/macos/seeder.sb "$APP_BUNDLE/Contents/Resources/seeder.sb"
 cp packaging/assets/Uncentral.icns "$APP_BUNDLE/Contents/Resources/Uncentral.icns"

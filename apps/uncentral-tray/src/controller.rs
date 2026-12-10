@@ -8,18 +8,20 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use chrono::{Datelike, Local, Timelike};
+use serde::Serialize;
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 use uncentral_adaptive::{AdaptiveState, SeedingBudget, evaluate_budget};
 use uncentral_core::{
-    AppConfig, DetectedModel, NetworkMode, SeedingStrength, StealthConfig, format_bytes_human,
+    AppConfig, DetectedModel, ModelEcosystem, NetworkMode, SeedingStrength, StealthConfig,
+    format_bytes_human,
 };
 use uncentral_crypto::{LocalIdentity, generate_session_token};
 use uncentral_discovery::{LanCatalogBeacon, build_nip94_model_event, publish_to_relay};
 use uncentral_hasher::{
-    apply_official_sha256_map, fetch_hf_official_sha256_map, hash_and_verify_model,
-    synthesize_hybrid_torrent,
+    SynthesizedTorrent, apply_official_sha256_map, fetch_hf_official_sha256_map,
+    hash_and_verify_model, synthesize_hybrid_torrent,
 };
 use uncentral_ipc::{
     IPC_TOKEN_ENV, SeederCommand, SeederEvent, default_socket_path, read_frame,
@@ -35,20 +37,24 @@ use uncentral_storage::{EncryptedStore, OverrideAction, OverrideEvent};
 
 use crate::icons::TrayVisualState;
 
-/// Actions triggered by the native tray menu UI.
+/// Actions triggered by the native tray menu or embedded desktop WebView UI.
 #[derive(Debug, Clone)]
 pub enum UiAction {
+    OpenMainWindow,
     ToggleMasterSeeding,
+    SetSharing(bool),
     SetStrength(SeedingStrength),
     ToggleModel(String),
+    SetModelSeeding(String, bool),
     ToggleStealthMode,
+    SetStealth(bool),
     ToggleLaunchAtLogin,
     RescanNow,
     PanicStop,
     Quit,
 }
 
-/// Immutable snapshot read by the native tray thread to refresh icons and menu labels.
+/// Immutable snapshot read by the native tray thread & embedded WebView to refresh UI state.
 #[derive(Debug, Clone)]
 pub struct TrayViewModel {
     pub visual_state: TrayVisualState,
@@ -56,6 +62,10 @@ pub struct TrayViewModel {
     pub adaptive_reason: String,
     pub points_line: String,
     pub identity_fingerprint: String,
+    pub points_total: u64,
+    pub streak_days: u32,
+    pub month_bytes_uploaded: u64,
+    pub scanning: bool,
     pub config: AppConfig,
     pub models: Vec<DetectedModel>,
     pub panic_active: bool,
@@ -69,10 +79,117 @@ impl Default for TrayViewModel {
             adaptive_reason: String::from("Starting up"),
             points_line: String::from("0 pts · Anonymous local mode"),
             identity_fingerprint: String::from("…"),
+            points_total: 0,
+            streak_days: 0,
+            month_bytes_uploaded: 0,
+            scanning: true,
             config: AppConfig::default(),
             models: Vec::new(),
             panic_active: false,
         }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DesktopModelPayload<'a> {
+    id: &'a str,
+    name: &'a str,
+    repo_id: Option<&'a str>,
+    revision: Option<&'a str>,
+    ecosystem: &'static str,
+    size_bytes: u64,
+    license: String,
+    auto_seed_eligible: bool,
+    verified: bool,
+    corrupted: bool,
+    seeding_enabled: bool,
+    infohash_v2: Option<String>,
+    magnet_uri: Option<String>,
+    web_seed_url: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DesktopSnapshotPayload<'a> {
+    headline: &'a str,
+    adaptive_reason: &'a str,
+    identity_fingerprint: &'a str,
+    points_total: u64,
+    streak_days: u32,
+    shared_bytes_month: u64,
+    sharing_enabled: bool,
+    strength: &'static str,
+    stealth_mode: bool,
+    panic_active: bool,
+    scanning: bool,
+    models: Vec<DesktopModelPayload<'a>>,
+}
+
+impl TrayViewModel {
+    /// Serializes a zero-PII live snapshot for the embedded Svelte 5 desktop UI.
+    pub fn to_desktop_snapshot_json(&self) -> String {
+        let strength = match self.config.strength {
+            SeedingStrength::Gentle => "gentle",
+            SeedingStrength::Balanced => "balanced",
+            SeedingStrength::Helpful => "helpful",
+        };
+        let models = self
+            .models
+            .iter()
+            .map(|m| {
+                let ecosystem = match m.ecosystem {
+                    ModelEcosystem::HuggingFace => "Hugging Face",
+                    ModelEcosystem::Ollama => "Ollama",
+                    ModelEcosystem::LmStudio => "LM Studio",
+                    ModelEcosystem::Mlx => "MLX",
+                    ModelEcosystem::LooseWeights | _ => "Local Weights",
+                };
+                let infohash_v2 = m.infohash.and_then(|ih| ih.v2.map(|v2| v2.to_hex()));
+                let magnet_uri = m.infohash.map(|ih| {
+                    let mut parts = Vec::new();
+                    if let Some(v1) = ih.v1 {
+                        parts.push(format!("xt=urn:btih:{}", v1.to_hex()));
+                    }
+                    if let Some(v2) = ih.v2 {
+                        parts.push(format!("xt=urn:btmh:1220{}", v2.to_hex()));
+                    }
+                    format!("magnet:?{}", parts.join("&"))
+                });
+                DesktopModelPayload {
+                    id: &m.id,
+                    name: &m.display_name,
+                    repo_id: m.hf_repo_id.as_deref(),
+                    revision: m.hf_revision.as_deref(),
+                    ecosystem,
+                    size_bytes: m.total_bytes,
+                    license: m.license.display_badge(),
+                    auto_seed_eligible: m.license.allows_auto_seed(),
+                    verified: m.verification.is_official_verified(),
+                    corrupted: m.verification.is_corrupted(),
+                    seeding_enabled: m.seeding_enabled,
+                    infohash_v2,
+                    magnet_uri,
+                    web_seed_url: m.web_seed_url.as_deref(),
+                }
+            })
+            .collect();
+
+        let payload = DesktopSnapshotPayload {
+            headline: &self.headline,
+            adaptive_reason: &self.adaptive_reason,
+            identity_fingerprint: &self.identity_fingerprint,
+            points_total: self.points_total,
+            streak_days: self.streak_days,
+            shared_bytes_month: self.month_bytes_uploaded,
+            sharing_enabled: self.config.master_seeding_enabled && !self.panic_active,
+            strength,
+            stealth_mode: matches!(self.config.network_mode, NetworkMode::Stealth(_)),
+            panic_active: self.panic_active,
+            scanning: self.scanning,
+            models,
+        };
+        serde_json::to_string(&payload).unwrap_or_else(|_| String::from("{}"))
     }
 }
 
@@ -211,6 +328,27 @@ pub async fn run_control_plane(
         .unwrap_or_default();
 
     let mut panic_active = false;
+    let mut models: Vec<DetectedModel> = Vec::new();
+    let mut scanning = true;
+
+    // Publish real identity + config immediately (<20 ms) so the menu bar and desktop window
+    // never stall on "Starting up / id …" while scanning or hashing local caches.
+    let mut last_budget = evaluate_budget(
+        &collect_system_snapshot(&config, panic_active, 0, 0).await,
+        &[],
+    );
+    update_view(
+        &view_state,
+        &config,
+        &models,
+        &points,
+        &identity,
+        &last_budget,
+        panic_active,
+        scanning,
+    );
+    notify_ui();
+
     let mut seeder: Option<ManagedSeeder> = match spawn_isolated_seeder(&paths).await {
         Ok(s) => Some(s),
         Err(err) => {
@@ -225,31 +363,17 @@ pub async fn run_control_plane(
     let (fs_tx, mut fs_rx) = mpsc::channel::<()>(4);
     let _watcher = ModelWatcher::start(&roots, fs_tx).ok();
 
-    // Perform initial non-blocking scan right away
-    let mut models = scan_hash_and_sync(
-        &roots,
-        &store,
-        &config,
-        &mut seeder,
-        &nostr_seed,
-        &mut lan_beacon,
-    )
-    .await;
+    // Channel for incremental background model discovery & hashing updates
+    let (index_tx, mut index_rx) = mpsc::channel::<IndexUpdate>(32);
 
-    let mut last_budget = evaluate_budget(
-        &collect_system_snapshot(&config, panic_active, 0, 0).await,
-        &[],
+    // Kick off non-blocking initial discovery + background hashing immediately
+    spawn_background_scan(
+        roots.clone(),
+        paths.db_path.clone(),
+        master_key.clone(),
+        config.clone(),
+        index_tx.clone(),
     );
-    update_view(
-        &view_state,
-        &config,
-        &models,
-        &points,
-        &identity,
-        &last_budget,
-        panic_active,
-    );
-    notify_ui();
 
     let mut adaptive_tick = tokio::time::interval(Duration::from_secs(5));
     let mut proof_tick = tokio::time::interval(Duration::from_secs(3600));
@@ -257,8 +381,90 @@ pub async fn run_control_plane(
 
     loop {
         tokio::select! {
+            Some(update) = index_rx.recv() => {
+                match update {
+                    IndexUpdate::Discovered(mut discovered) => {
+                        for m in &mut discovered {
+                            if let Ok(Some(override_val)) = store.get_model_seeding_override(&m.id) {
+                                m.seeding_enabled = override_val;
+                            }
+                        }
+                        models = discovered;
+                    }
+                    IndexUpdate::ModelReady(indexed, synth) => {
+                        let indexed = *indexed;
+                        if let Some(slot) = models.iter_mut().find(|m| m.id == indexed.id) {
+                            let user_toggle = slot.seeding_enabled;
+                            *slot = indexed;
+                            if !slot.verification.is_corrupted() {
+                                slot.seeding_enabled = user_toggle;
+                            }
+                            if let Some(synth) = synth.map(|b| *b) {
+                                slot.infohash = Some(synth.infohash);
+                                if slot.seeding_enabled && !slot.verification.is_corrupted() {
+                                    if let Some(s) = seeder.as_mut() {
+                                        let _ = s
+                                            .send_command(&SeederCommand::AddSeed {
+                                                model_id: slot.id.clone(),
+                                                infohash: synth.infohash,
+                                                torrent_bytes: synth.torrent_bytes,
+                                                file_paths: slot
+                                                    .files
+                                                    .iter()
+                                                    .map(|f| (f.relative_path.clone(), f.disk_path.clone()))
+                                                    .collect(),
+                                                web_seed_url: slot.web_seed_url.clone(),
+                                                super_seeding: true,
+                                            })
+                                            .await;
+                                    }
+                                    if config.enable_nostr_catalog && slot.license.allows_auto_seed() {
+                                        if let Ok(ev) = build_nip94_model_event(&nostr_seed, slot, &synth.magnet_uri) {
+                                            for relay in &config.nostr_relays {
+                                                let relay = relay.clone();
+                                                let ev_clone = ev.clone();
+                                                let mode = config.network_mode.clone();
+                                                tokio::spawn(async move {
+                                                    let _ = publish_to_relay(&relay, &ev_clone, &mode).await;
+                                                });
+                                            }
+                                        }
+                                    }
+                                    if config.enable_lan_mdns_catalog
+                                        && matches!(config.network_mode, NetworkMode::Everyday)
+                                        && lan_beacon.is_none()
+                                    {
+                                        lan_beacon = LanCatalogBeacon::start(
+                                            "node",
+                                            6881,
+                                            &synth.infohash.canonical_id(),
+                                        )
+                                        .ok();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    IndexUpdate::Finished => {
+                        scanning = false;
+                        info!(count = models.len(), "completed background model indexing");
+                    }
+                }
+                update_view(
+                    &view_state,
+                    &config,
+                    &models,
+                    &points,
+                    &identity,
+                    &last_budget,
+                    panic_active,
+                    scanning,
+                );
+                notify_ui();
+            }
             Some(action) = action_rx.recv() => {
                 match action {
+                    UiAction::OpenMainWindow => {}
                     UiAction::ToggleMasterSeeding => {
                         config.master_seeding_enabled = !config.master_seeding_enabled;
                         if config.master_seeding_enabled {
@@ -271,6 +477,24 @@ pub async fn run_control_plane(
                         record_manual_override(
                             &store,
                             if config.master_seeding_enabled {
+                                OverrideAction::Resumed
+                            } else {
+                                OverrideAction::Paused
+                            },
+                        );
+                    }
+                    UiAction::SetSharing(enabled) => {
+                        config.master_seeding_enabled = enabled;
+                        if enabled {
+                            panic_active = false;
+                            if seeder.is_none() {
+                                seeder = spawn_isolated_seeder(&paths).await.ok();
+                            }
+                        }
+                        let _ = store.save_config(&config);
+                        record_manual_override(
+                            &store,
+                            if enabled {
                                 OverrideAction::Resumed
                             } else {
                                 OverrideAction::Paused
@@ -290,49 +514,26 @@ pub async fn run_control_plane(
                         record_manual_override(&store, dir);
                     }
                     UiAction::ToggleModel(model_id) => {
-                        if let Some(m) = models.iter_mut().find(|m| m.id == model_id) {
-                            if !m.verification.is_corrupted() {
-                                m.seeding_enabled = !m.seeding_enabled;
-                                let _ = store.set_model_seeding_override(&m.id, m.seeding_enabled);
-                                if let Some(ref mut s) = seeder {
-                                    if m.seeding_enabled {
-                                        if let Ok(synth) = synthesize_hybrid_torrent(m, Some(&store)) {
-                                            let _ = s.send_command(&SeederCommand::AddSeed {
-                                                model_id: m.id.clone(),
-                                                infohash: synth.infohash,
-                                                torrent_bytes: synth.torrent_bytes,
-                                                file_paths: m.files.iter().map(|f| (f.relative_path.clone(), f.disk_path.clone())).collect(),
-                                                web_seed_url: m.web_seed_url.clone(),
-                                                super_seeding: true,
-                                            }).await;
-                                        }
-                                    } else {
-                                        let _ = s.send_command(&SeederCommand::RemoveSeed {
-                                            model_id: m.id.clone(),
-                                        }).await;
-                                    }
-                                }
-                            }
+                        if let Some(m) = models.iter_mut().find(|m| m.id == model_id)
+                            && !m.verification.is_corrupted()
+                        {
+                            let next = !m.seeding_enabled;
+                            apply_model_seeding_toggle(m, next, &store, &mut seeder).await;
+                        }
+                    }
+                    UiAction::SetModelSeeding(model_id, enabled) => {
+                        if let Some(m) = models.iter_mut().find(|m| m.id == model_id)
+                            && !m.verification.is_corrupted()
+                        {
+                            apply_model_seeding_toggle(m, enabled, &store, &mut seeder).await;
                         }
                     }
                     UiAction::ToggleStealthMode => {
                         let entering_stealth = matches!(config.network_mode, NetworkMode::Everyday);
-                        config.network_mode = if entering_stealth {
-                            NetworkMode::Stealth(StealthConfig::default())
-                        } else {
-                            NetworkMode::Everyday
-                        };
-                        let _ = store.save_config(&config);
-                        if entering_stealth {
-                            if let Some(beacon) = lan_beacon.take() {
-                                beacon.shutdown();
-                            }
-                        }
-                        if let Some(ref mut s) = seeder {
-                            let _ = s.send_command(&SeederCommand::SetNetworkMode {
-                                mode: config.network_mode.clone(),
-                            }).await;
-                        }
+                        apply_stealth_mode(entering_stealth, &mut config, &store, &mut seeder, &mut lan_beacon).await;
+                    }
+                    UiAction::SetStealth(entering_stealth) => {
+                        apply_stealth_mode(entering_stealth, &mut config, &store, &mut seeder, &mut lan_beacon).await;
                     }
                     UiAction::ToggleLaunchAtLogin => {
                         config.launch_at_login = !config.launch_at_login;
@@ -342,15 +543,15 @@ pub async fn run_control_plane(
                         let _ = store.save_config(&config);
                     }
                     UiAction::RescanNow => {
+                        scanning = true;
                         let r = ScanRoots::discover_default(&config.extra_scan_dirs);
-                        models = scan_hash_and_sync(
-                            &r,
-                            &store,
-                            &config,
-                            &mut seeder,
-                            &nostr_seed,
-                            &mut lan_beacon,
-                        ).await;
+                        spawn_background_scan(
+                            r,
+                            paths.db_path.clone(),
+                            master_key.clone(),
+                            config.clone(),
+                            index_tx.clone(),
+                        );
                     }
                     UiAction::PanicStop => {
                         warn!("PANIC MODE triggered by user");
@@ -390,23 +591,23 @@ pub async fn run_control_plane(
                 let snap = collect_system_snapshot(&config, panic_active, 0, 0).await;
                 last_budget = evaluate_budget(&snap, &overrides);
                 apply_budget_to_seeder(&mut seeder, &last_budget).await;
-                update_view(&view_state, &config, &models, &points, &identity, &last_budget, panic_active);
+                update_view(&view_state, &config, &models, &points, &identity, &last_budget, panic_active, scanning);
                 notify_ui();
             }
             Some(()) = fs_rx.recv() => {
                 // Coalesce bursty FS events briefly
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 while fs_rx.try_recv().is_ok() {}
+                scanning = true;
                 let r = ScanRoots::discover_default(&config.extra_scan_dirs);
-                models = scan_hash_and_sync(
-                    &r,
-                    &store,
-                    &config,
-                    &mut seeder,
-                    &nostr_seed,
-                    &mut lan_beacon,
-                ).await;
-                update_view(&view_state, &config, &models, &points, &identity, &last_budget, panic_active);
+                spawn_background_scan(
+                    r,
+                    paths.db_path.clone(),
+                    master_key.clone(),
+                    config.clone(),
+                    index_tx.clone(),
+                );
+                update_view(&view_state, &config, &models, &points, &identity, &last_budget, panic_active, scanning);
                 notify_ui();
             }
             _ = adaptive_tick.tick() => {
@@ -430,7 +631,7 @@ pub async fn run_control_plane(
                     }
                 }
 
-                update_view(&view_state, &config, &models, &points, &identity, &last_budget, panic_active);
+                update_view(&view_state, &config, &models, &points, &identity, &last_budget, panic_active, scanning);
                 notify_ui();
             }
             _ = proof_tick.tick() => {
@@ -472,85 +673,134 @@ pub async fn run_control_plane(
     Ok(())
 }
 
-async fn scan_hash_and_sync(
-    roots: &ScanRoots,
+enum IndexUpdate {
+    Discovered(Vec<DetectedModel>),
+    ModelReady(Box<DetectedModel>, Option<Box<SynthesizedTorrent>>),
+    Finished,
+}
+
+async fn apply_model_seeding_toggle(
+    m: &mut DetectedModel,
+    enabled: bool,
     store: &EncryptedStore,
-    config: &AppConfig,
     seeder: &mut Option<ManagedSeeder>,
-    nostr_seed: &[u8; 32],
+) {
+    m.seeding_enabled = enabled;
+    let _ = store.set_model_seeding_override(&m.id, m.seeding_enabled);
+    if let Some(s) = seeder.as_mut() {
+        if m.seeding_enabled {
+            if let Ok(synth) = synthesize_hybrid_torrent(m, Some(store)) {
+                let _ = s
+                    .send_command(&SeederCommand::AddSeed {
+                        model_id: m.id.clone(),
+                        infohash: synth.infohash,
+                        torrent_bytes: synth.torrent_bytes,
+                        file_paths: m
+                            .files
+                            .iter()
+                            .map(|f| (f.relative_path.clone(), f.disk_path.clone()))
+                            .collect(),
+                        web_seed_url: m.web_seed_url.clone(),
+                        super_seeding: true,
+                    })
+                    .await;
+            }
+        } else {
+            let _ = s
+                .send_command(&SeederCommand::RemoveSeed {
+                    model_id: m.id.clone(),
+                })
+                .await;
+        }
+    }
+}
+
+async fn apply_stealth_mode(
+    entering_stealth: bool,
+    config: &mut AppConfig,
+    store: &EncryptedStore,
+    seeder: &mut Option<ManagedSeeder>,
     lan_beacon: &mut Option<LanCatalogBeacon>,
-) -> Vec<DetectedModel> {
-    let mut models = scan_all_async(roots.clone()).await;
-    let proxy = match &config.network_mode {
-        NetworkMode::Stealth(cfg) => cfg.socks5_proxy.as_deref(),
-        NetworkMode::Everyday => None,
+) {
+    config.network_mode = if entering_stealth {
+        NetworkMode::Stealth(StealthConfig::default())
+    } else {
+        NetworkMode::Everyday
     };
+    let _ = store.save_config(config);
+    if entering_stealth && let Some(beacon) = lan_beacon.take() {
+        beacon.shutdown();
+    }
+    if let Some(s) = seeder.as_mut() {
+        let _ = s
+            .send_command(&SeederCommand::SetNetworkMode {
+                mode: config.network_mode.clone(),
+            })
+            .await;
+    }
+}
 
-    for m in &mut models {
-        // Apply persisted per-model toggle override
-        if let Ok(Some(override_val)) = store.get_model_seeding_override(&m.id) {
-            m.seeding_enabled = override_val;
-        }
-        // Fetch official HF SHA-256 digests when repo+rev known (gracefully skipped offline)
-        if let (Some(repo), Some(rev)) = (m.hf_repo_id.as_deref(), m.hf_revision.as_deref()) {
-            let map = fetch_hf_official_sha256_map(repo, rev, proxy).await;
-            apply_official_sha256_map(m, &map);
+fn spawn_background_scan(
+    roots: ScanRoots,
+    db_path: PathBuf,
+    master_key: uncentral_crypto::MasterKey,
+    config: AppConfig,
+    tx: mpsc::Sender<IndexUpdate>,
+) {
+    tokio::spawn(async move {
+        let discovered = scan_all_async(roots).await;
+        if tx
+            .send(IndexUpdate::Discovered(discovered.clone()))
+            .await
+            .is_err()
+        {
+            return;
         }
 
-        let concurrency = detect_hash_concurrency_for_path(&m.root_path);
-        if let Err(err) = hash_and_verify_model(m, Some(store), concurrency) {
-            warn!(model = %m.display_name, error = %err, "hashing failed");
-            continue;
-        }
+        let proxy = match &config.network_mode {
+            NetworkMode::Stealth(cfg) => cfg.socks5_proxy.clone(),
+            NetworkMode::Everyday => None,
+        };
 
-        if let Ok(synth) = synthesize_hybrid_torrent(m, Some(store)) {
-            m.infohash = Some(synth.infohash);
-            if m.seeding_enabled && !m.verification.is_corrupted() {
-                if let Some(s) = seeder.as_mut() {
-                    let _ = s
-                        .send_command(&SeederCommand::AddSeed {
-                            model_id: m.id.clone(),
-                            infohash: synth.infohash,
-                            torrent_bytes: synth.torrent_bytes,
-                            file_paths: m
-                                .files
-                                .iter()
-                                .map(|f| (f.relative_path.clone(), f.disk_path.clone()))
-                                .collect(),
-                            web_seed_url: m.web_seed_url.clone(),
-                            super_seeding: true,
-                        })
-                        .await;
+        for mut m in discovered {
+            if let (Some(repo), Some(rev)) = (m.hf_repo_id.as_deref(), m.hf_revision.as_deref()) {
+                let map = fetch_hf_official_sha256_map(repo, rev, proxy.as_deref()).await;
+                apply_official_sha256_map(&mut m, &map);
+            }
+
+            let db_p = db_path.clone();
+            let mk = master_key.clone();
+            let hashed = tokio::task::spawn_blocking(move || {
+                let store_opt = mk
+                    .derive_db_key()
+                    .ok()
+                    .zip(mk.derive_identity_wrap_key().ok())
+                    .and_then(|(dek, wrap)| EncryptedStore::open(&db_p, dek, wrap).ok());
+                let concurrency = detect_hash_concurrency_for_path(&m.root_path);
+                if let Err(err) = hash_and_verify_model(&mut m, store_opt.as_ref(), concurrency) {
+                    warn!(model = %m.display_name, error = %err, "hashing failed");
+                    return (m, None);
                 }
+                let synth = synthesize_hybrid_torrent(&m, store_opt.as_ref()).ok();
+                (m, synth)
+            })
+            .await;
 
-                // Publish signed Nostr NIP-94 catalog event for permissive verified models
-                if config.enable_nostr_catalog && m.license.allows_auto_seed() {
-                    if let Ok(ev) = build_nip94_model_event(nostr_seed, m, &synth.magnet_uri) {
-                        for relay in &config.nostr_relays {
-                            let relay = relay.clone();
-                            let ev_clone = ev.clone();
-                            let mode = config.network_mode.clone();
-                            tokio::spawn(async move {
-                                let _ = publish_to_relay(&relay, &ev_clone, &mode).await;
-                            });
-                        }
-                    }
-                }
+            if let Ok((ready_model, synth)) = hashed
+                && tx
+                    .send(IndexUpdate::ModelReady(
+                        Box::new(ready_model),
+                        synth.map(Box::new),
+                    ))
+                    .await
+                    .is_err()
+            {
+                return;
             }
         }
-    }
 
-    if config.enable_lan_mdns_catalog
-        && matches!(config.network_mode, NetworkMode::Everyday)
-        && lan_beacon.is_none()
-    {
-        if let Some(first_ih) = models.iter().find_map(|m| m.infohash) {
-            *lan_beacon = LanCatalogBeacon::start("node", 6881, &first_ih.canonical_id()).ok();
-        }
-    }
-
-    info!(count = models.len(), "completed non-blocking model scan");
-    models
+        let _ = tx.send(IndexUpdate::Finished).await;
+    });
 }
 
 async fn apply_budget_to_seeder(seeder: &mut Option<ManagedSeeder>, budget: &SeedingBudget) {
@@ -578,6 +828,7 @@ fn record_manual_override(store: &EncryptedStore, action: OverrideAction) {
     let _ = store.record_override_event(&ev);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn update_view(
     view_state: &Arc<Mutex<TrayViewModel>>,
     config: &AppConfig,
@@ -586,6 +837,7 @@ fn update_view(
     identity: &LocalIdentity,
     budget: &SeedingBudget,
     panic_active: bool,
+    scanning: bool,
 ) {
     let active_count = models.iter().filter(|m| m.seeding_enabled).count();
     let visual_state = if panic_active {
@@ -608,6 +860,8 @@ fn update_view(
     let shared_str = format_bytes_human(points.month_bytes_uploaded);
     let headline = if panic_active {
         String::from("Uncentral · Stopped (Panic mode)")
+    } else if scanning && models.is_empty() {
+        String::from("Uncentral · Scanning local models…")
     } else if active_count == 0 {
         format!(
             "Uncentral · {} models found · {shared_str} this month",
@@ -624,13 +878,19 @@ fn update_view(
         points.badges.len()
     );
 
-    let mut vm = view_state.lock().expect("view_state lock poisoned");
+    let mut vm = view_state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     *vm = TrayViewModel {
         visual_state,
         headline,
         adaptive_reason: budget.user_facing_reason.clone(),
         points_line,
         identity_fingerprint: identity.anonymous_fingerprint(),
+        points_total: pts,
+        streak_days: points.streak_days,
+        month_bytes_uploaded: points.month_bytes_uploaded,
+        scanning,
         config: config.clone(),
         models: models.to_vec(),
         panic_active,

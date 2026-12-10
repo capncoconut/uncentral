@@ -2,6 +2,7 @@ import "./app.css";
 import { createAgent } from "@ui-sdk/svelte/agent";
 import { mount } from "svelte";
 import App from "./App.svelte";
+import { isNativeDesktop } from "./lib/native";
 import { DEMO_MODELS, DEMO_TRANSFERS } from "./lib/transfers";
 
 declare global {
@@ -12,8 +13,9 @@ declare global {
 
 window.__uncentralAgent = createAgent();
 
+const nativeDesktop = isNativeDesktop();
 const params = new URLSearchParams(window.location.search);
-const demoPreview = import.meta.env.DEV || params.has("demo");
+const demoPreview = !nativeDesktop && (import.meta.env.DEV || params.has("demo"));
 
 let onboarded = false;
 try {
@@ -23,21 +25,30 @@ try {
 }
 
 const showOnboarding =
-  params.has("onboarding") || (demoPreview && !params.has("skipOnboarding") && !onboarded);
+  params.has("onboarding") ||
+  ((nativeDesktop || demoPreview) && !params.has("skipOnboarding") && !onboarded);
 
 const app = mount(App, {
   target: document.getElementById("app")!,
-  props: demoPreview
+  props: nativeDesktop
     ? {
-        initialModels: DEMO_MODELS,
-        initialTransfers: DEMO_TRANSFERS,
+        nativeMode: true,
         initialTab: "transfers",
-        simulateTransfers: true,
+        simulateTransfers: false,
+        connectRelays: true,
         showOnboarding,
       }
-    : {
-        showOnboarding: params.has("onboarding"),
-      },
+    : demoPreview
+      ? {
+          initialModels: DEMO_MODELS,
+          initialTransfers: DEMO_TRANSFERS,
+          initialTab: "transfers",
+          simulateTransfers: true,
+          showOnboarding,
+        }
+      : {
+          showOnboarding: params.has("onboarding"),
+        },
 });
 
 export default app;

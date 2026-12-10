@@ -10,9 +10,9 @@ Download packaged apps from [GitHub Releases](https://github.com/wrong-nebula/un
 
 | Platform | Package | Notes |
 |---|---|---|
-| **macOS** (Apple Silicon & Intel) | `Uncentral-*-macos-{arm64,x86_64}.dmg` | Native menu bar app (`LSUIElement`, no Dock icon) + `uncentral-ctl` |
-| **Windows** (x64) | `Uncentral-*-windows-x64.msi` · `*-portable.zip` | Native system tray app (no console window) + `uncentral://` handler + CLI |
-| **Linux** (x86_64) | `Uncentral-*-linux-x86_64.AppImage` · `uncentral_*_amd64.deb` | System tray app, `.desktop` entry, `hicolor` icons, and systemd user unit |
+| **macOS** (Apple Silicon & Intel) | `Uncentral-*-macos-{arm64,x86_64}.dmg` | Native menu bar app + built-in desktop UI (`WKWebView`) + `uncentral-ctl` |
+| **Windows** (x64) | `Uncentral-*-windows-x64.msi` · `*-portable.zip` | Native system tray app + built-in desktop UI (`WebView2`) + CLI |
+| **Linux** (x86_64) | `Uncentral-*-linux-x86_64.AppImage` · `uncentral_*_amd64.deb` | System tray app + built-in desktop UI (`WebKitGTK`), `.desktop`, and systemd unit |
 
 ## Quick Start (CLI & AI Agents)
 
@@ -33,18 +33,19 @@ uncentral-ctl agent install
 ## Build & Package From Source
 
 ```bash
-# Release binaries: uncentral (tray/menu bar), uncentral-seeder (sandboxed worker), uncentral-ctl (CLI/MCP)
+# Build embedded desktop UI + release binaries
+(cd web && npm ci && npm run build)
 cargo build --workspace --release
 
-# macOS Menu Bar app (.app + drag-to-Applications .dmg)
-packaging/macos/build-dmg.sh 0.1.0 target/release
+# macOS Menu Bar + Desktop app (.app + drag-to-Applications .dmg)
+packaging/macos/build-dmg.sh 0.1.1 target/release
 
 # Linux (.deb + .AppImage + .tar.gz)
-packaging/linux/build-deb.sh 0.1.0 target/release
-packaging/linux/build-appimage.sh 0.1.0 target/release
+packaging/linux/build-deb.sh 0.1.1 target/release
+packaging/linux/build-appimage.sh 0.1.1 target/release
 
 # Windows (.msi + portable .zip, in PowerShell)
-.\packaging\windows\package.ps1 -Version 0.1.0 -BinDir target\release
+.\packaging\windows\package.ps1 -Version 0.1.1 -BinDir target\release
 ```
 
 ## Contributing & Security

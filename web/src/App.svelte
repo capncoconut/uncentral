@@ -52,6 +52,11 @@
   import ThemeIconMorph from "./lib/components/ThemeIconMorph.svelte";
   import TransferIconMorph from "./lib/components/TransferIconMorph.svelte";
   import {
+    postNativeAction,
+    subscribeNativeSnapshots,
+    type NativeDesktopSnapshot,
+  } from "./lib/native";
+  import {
     DEFAULT_RELAYS,
     formatBytes,
     subscribeCatalog,
@@ -71,6 +76,7 @@
     simulateTransfers?: boolean;
     connectRelays?: boolean;
     showOnboarding?: boolean;
+    nativeMode?: boolean;
   }
 
   let {
@@ -80,6 +86,7 @@
     simulateTransfers = false,
     connectRelays = true,
     showOnboarding = false,
+    nativeMode = false,
   }: Props = $props();
 
   let activeTab = $state<string | null>("catalog");
@@ -91,11 +98,32 @@
   let transferFilter = $state<string | null>("all");
   let discoveredModels = $state<CatalogModel[]>([]);
   let transferOverrides = $state<TransferItem[] | null>(null);
+  let nativeSnapshot = $state<NativeDesktopSnapshot | null>(null);
+
+  const nativeCatalogModels = $derived<CatalogModel[]>(
+    (nativeSnapshot?.models ?? [])
+      .filter((m) => Boolean(m.magnetUri))
+      .map((m) => ({
+        id: m.id,
+        name: m.name,
+        repoId: m.repoId,
+        revision: m.revision,
+        sizeBytes: m.sizeBytes,
+        license: m.license,
+        autoSeedEligible: m.autoSeedEligible,
+        verified: m.verified,
+        infohashV2: m.infohashV2,
+        magnetUri: m.magnetUri ?? "",
+        webSeedUrl: m.webSeedUrl,
+        pubkey: nativeSnapshot?.identityFingerprint ?? "local",
+        createdAt: Math.floor(Date.now() / 1000),
+      }))
+  );
 
   const models = $derived.by(() => {
     const seen = new Set<string>();
     const merged: CatalogModel[] = [];
-    for (const m of [...discoveredModels, ...initialModels]) {
+    for (const m of [...nativeCatalogModels, ...discoveredModels, ...initialModels]) {
       if (!seen.has(m.magnetUri)) {
         seen.add(m.magnetUri);
         merged.push(m);
@@ -104,7 +132,36 @@
     return merged.sort((a, b) => b.createdAt - a.createdAt);
   });
 
-  const transfers = $derived(transferOverrides ?? initialTransfers);
+  const nativeTransfers = $derived<TransferItem[]>(
+    (nativeSnapshot?.models ?? []).map((m) => ({
+      id: m.id,
+      name: m.name,
+      repoId: m.repoId ?? m.name,
+      license: m.license,
+      cacheFormat: m.ecosystem,
+      sizeBytes: m.sizeBytes,
+      completedBytes: m.sizeBytes,
+      uploadedBytes: 0,
+      downBytesPerSec: 0,
+      upBytesPerSec: 0,
+      peers: 0,
+      rarityMultiplier: 1.0,
+      verified: m.verified,
+      autoSeedEligible: m.autoSeedEligible,
+      webSeedActive: Boolean(m.webSeedUrl),
+      enabled: m.seedingEnabled && !m.corrupted,
+      state: m.corrupted ? "paused" : m.seedingEnabled ? "seeding" : "paused",
+      note: m.corrupted
+        ? "SHA-256 hash mismatch — seeding disabled for safety"
+        : m.autoSeedEligible
+          ? `${m.license} · ${m.verified ? "Verified SHA-256 · PirateFace-compat" : "Local cache indexed"}`
+          : `${m.license} · Manual-only license (toggle to opt in)`,
+    }))
+  );
+
+  const transfers = $derived(
+    nativeMode ? nativeTransfers : (transferOverrides ?? initialTransfers)
+  );
 
   let relays = $state<string[]>([...DEFAULT_RELAYS]);
   let customRelayInput = $state("");
@@ -192,7 +249,9 @@
   );
 
   const totalSharedBytes = $derived(
-    effectiveTransfers.reduce((sum, item) => sum + item.uploadedBytes, 0)
+    nativeMode
+      ? (nativeSnapshot?.sharedBytesMonth ?? 0)
+      : effectiveTransfers.reduce((sum, item) => sum + item.uploadedBytes, 0)
   );
 
   const totalPeers = $derived(
@@ -200,12 +259,22 @@
   );
 
   const rarityPoints = $derived(
-    Math.round(
-      effectiveTransfers.reduce(
-        (sum, item) => sum + (item.uploadedBytes / 1_000_000_000) * 18 * item.rarityMultiplier,
-        0
-      )
-    )
+    nativeMode
+      ? (nativeSnapshot?.pointsTotal ?? 0)
+      : Math.round(
+          effectiveTransfers.reduce(
+            (sum, item) => sum + (item.uploadedBytes / 1_000_000_000) * 18 * item.rarityMultiplier,
+            0
+          )
+        )
+  );
+
+  const streakLabel = $derived(
+    !nodeRunning
+      ? "Paused"
+      : nativeMode
+        ? `${nativeSnapshot?.streakDays ?? 0} ${nativeSnapshot?.streakDays === 1 ? "day" : "days"}`
+        : "12 days"
   );
 
   const trayIconName = $derived<NodeIconState>(
@@ -245,6 +314,16 @@
 
   function completeOnboarding() {
     onboardingOpen = false;
+    if (nativeMode) {
+      if (
+        seedingStrength === "gentle" ||
+        seedingStrength === "balanced" ||
+        seedingStrength === "helpful"
+      ) {
+        postNativeAction({ type: "set_strength", strength: seedingStrength });
+      }
+      postNativeAction({ type: "set_stealth", enabled: stealthMode });
+    }
     try {
       window.localStorage?.setItem("uncentral.onboarded", "1");
     } catch {
@@ -252,7 +331,33 @@
     }
   }
 
+  function setSharing(next: boolean) {
+    sharingEnabled = next;
+    if (next) panicTriggered = false;
+    if (nativeMode) {
+      postNativeAction({ type: "set_sharing", enabled: next });
+    }
+  }
+
+  function setStrength(next: string | null) {
+    seedingStrength = next;
+    if (nativeMode && (next === "gentle" || next === "balanced" || next === "helpful")) {
+      postNativeAction({ type: "set_strength", strength: next });
+    }
+  }
+
+  function setStealth(next: boolean) {
+    stealthMode = next;
+    if (nativeMode) {
+      postNativeAction({ type: "set_stealth", enabled: next });
+    }
+  }
+
   function toggleTransfer(id: string, enabled: boolean) {
+    if (nativeMode) {
+      postNativeAction({ type: "set_model_seeding", id, enabled });
+      return;
+    }
     transferOverrides = transfers.map((item) => {
       if (item.id !== id) return item;
       const nextState = !enabled
@@ -286,6 +391,18 @@
     activeTab = initialTab;
     onboardingOpen = showOnboarding;
 
+    let stopNative: (() => void) | undefined;
+    if (nativeMode) {
+      stopNative = subscribeNativeSnapshots((snap) => {
+        nativeSnapshot = snap;
+        sharingEnabled = snap.sharingEnabled;
+        seedingStrength = snap.strength;
+        stealthMode = snap.stealthMode;
+        panicTriggered = snap.panicActive;
+      });
+      postNativeAction({ type: "ready" });
+    }
+
     let stopRelays: (() => void) | undefined;
     if (connectRelays) {
       stopRelays = subscribeCatalog(
@@ -308,6 +425,7 @@
     }
 
     return () => {
+      stopNative?.();
       stopRelays?.();
       if (timer) clearInterval(timer);
     };
@@ -351,6 +469,9 @@
     if (!open && details.returnValue === "confirm") {
       panicTriggered = true;
       sharingEnabled = false;
+      if (nativeMode) {
+        postNativeAction({ type: "panic" });
+      }
     }
   }
 </script>
@@ -608,12 +729,7 @@
               </p>
             </div>
             {#if panicTriggered || !sharingEnabled}
-              <Button
-                onclick={() => {
-                  panicTriggered = false;
-                  sharingEnabled = true;
-                }}
-              >
+              <Button onclick={() => setSharing(true)}>
                 Resume
               </Button>
             {/if}
@@ -649,7 +765,7 @@
 
           <div class="stat-card">
             <span class="stat-label">Streak</span>
-            <strong class="stat-value">{nodeRunning ? "12 days" : "Paused"}</strong>
+            <strong class="stat-value">{streakLabel}</strong>
             <span class="stat-sub" data-tone={nodeRunning ? "green" : "amber"}>
               {activeTransferCount} of {effectiveTransfers.length} models active
             </span>
@@ -660,21 +776,32 @@
           <div class="toolbar-copy">
             <NodeStateMorph state={trayIconName} size={16} seedingActive={isActivelySeeding} />
             <span class="hint">
-              {stealthMode
-                ? "Stealth SOCKS5 active"
-                : !nodeRunning
-                  ? trayStatusSummary
-                  : `AC power · ${seedingStrength ?? "balanced"} mode · zero-copy cache`}
+              {#if nativeMode && nativeSnapshot}
+                {nativeSnapshot.scanning
+                  ? "Scanning local caches…"
+                  : `${nativeSnapshot.adaptiveReason} · id ${nativeSnapshot.identityFingerprint}`}
+              {:else if stealthMode}
+                Stealth SOCKS5 active
+              {:else if !nodeRunning}
+                {trayStatusSummary}
+              {:else}
+                AC power · {seedingStrength ?? "balanced"} mode · zero-copy cache
+              {/if}
             </span>
           </div>
 
-          <SegmentedControl aria-label="Filter transfers" bind:value={transferFilter}>
-            <SegmentedControlIndicator />
-            <SegmentedControlItem value="all">All</SegmentedControlItem>
-            <SegmentedControlItem value="active">Active</SegmentedControlItem>
-            <SegmentedControlItem value="seeding">Seeding</SegmentedControlItem>
-            <SegmentedControlItem value="paused">Paused</SegmentedControlItem>
-          </SegmentedControl>
+          <div class="toolbar-actions">
+            {#if nativeMode}
+              <Button onclick={() => postNativeAction({ type: "rescan" })}>Rescan</Button>
+            {/if}
+            <SegmentedControl aria-label="Filter transfers" bind:value={transferFilter}>
+              <SegmentedControlIndicator />
+              <SegmentedControlItem value="all">All</SegmentedControlItem>
+              <SegmentedControlItem value="active">Active</SegmentedControlItem>
+              <SegmentedControlItem value="seeding">Seeding</SegmentedControlItem>
+              <SegmentedControlItem value="paused">Paused</SegmentedControlItem>
+            </SegmentedControl>
+          </div>
         </div>
 
         {#if filteredTransfers.length === 0}
@@ -812,9 +939,7 @@
           </div>
           <Switch
             bind:checked={sharingEnabled}
-            onCheckedChange={(next) => {
-              if (next) panicTriggered = false;
-            }}
+            onCheckedChange={(next) => setSharing(next)}
           >
             <SwitchThumb />
           </Switch>
@@ -827,7 +952,10 @@
               Single adaptive control governing upload ceilings, idle boost, and overnight sharing.
             </FieldDescription>
           </div>
-          <SegmentedControl bind:value={seedingStrength}>
+          <SegmentedControl
+            bind:value={seedingStrength}
+            onValueChange={(next) => setStrength(next)}
+          >
             <SegmentedControlIndicator />
             <SegmentedControlItem value="gentle">Gentle</SegmentedControlItem>
             <SegmentedControlItem value="balanced">Balanced</SegmentedControlItem>
@@ -842,7 +970,10 @@
               Hard-disables UDP, DHT, LSD, and UPnP; forces TCP traffic through Tor or VPN SOCKS5.
             </FieldDescription>
           </div>
-          <Switch bind:checked={stealthMode}>
+          <Switch
+            bind:checked={stealthMode}
+            onCheckedChange={(next) => setStealth(next)}
+          >
             <SwitchThumb />
           </Switch>
         </Field>
@@ -1153,6 +1284,13 @@
     display: inline-flex;
     align-items: center;
     gap: 0.5rem;
+  }
+
+  .toolbar-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.55rem;
   }
 
   .transfer-list {

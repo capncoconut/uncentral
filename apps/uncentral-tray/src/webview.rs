@@ -1,0 +1,214 @@
+//! Embedded native OS WebView window (`wry` — WKWebView on macOS, WebView2 on Windows,
+//! WebKitGTK on Linux) serving the compiled Svelte 5 + OpenMono UI directly from memory with
+//! zero localhost HTTP server and a live bidirectional JSON IPC bridge to the Rust control plane.
+
+use std::borrow::Cow;
+
+use anyhow::{Context, Result};
+use serde::Deserialize;
+use tracing::{debug, warn};
+use uncentral_core::SeedingStrength;
+use winit::dpi::{LogicalSize, PhysicalSize};
+use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
+use winit::window::{Window, WindowAttributes, WindowId};
+use wry::http::Response;
+use wry::{WebView, WebViewBuilder};
+
+use crate::UserEvent;
+use crate::controller::UiAction;
+
+include!(concat!(env!("OUT_DIR"), "/embedded_web.rs"));
+
+/// Inbound JSON action posted from the embedded Svelte UI via `window.ipc.postMessage(...)`.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum InboundWebMessage {
+    Ready,
+    SetSharing { enabled: bool },
+    SetStrength { strength: String },
+    SetStealth { enabled: bool },
+    SetModelSeeding { id: String, enabled: bool },
+    Rescan,
+    Panic,
+}
+
+/// Native desktop window hosting the embedded Uncentral WebView.
+pub struct DesktopWindow {
+    window: Window,
+    webview: WebView,
+}
+
+impl DesktopWindow {
+    /// Creates the native desktop window and mounts the embedded Svelte UI over the
+    /// custom `uncentral://localhost/` memory protocol.
+    pub fn create(
+        event_loop: &ActiveEventLoop,
+        proxy: &EventLoopProxy<UserEvent>,
+        visible: bool,
+    ) -> Result<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            let _ = gtk::init();
+        }
+
+        let attrs = WindowAttributes::default()
+            .with_title("Uncentral")
+            .with_inner_size(LogicalSize::new(1080.0_f64, 760.0_f64))
+            .with_min_inner_size(LogicalSize::new(420.0_f64, 580.0_f64))
+            .with_visible(visible);
+
+        let window = event_loop
+            .create_window(attrs)
+            .context("creating native Uncentral window")?;
+
+        let ipc_proxy = proxy.clone();
+        let webview = WebViewBuilder::new()
+            .with_background_color((11, 13, 17, 255))
+            .with_custom_protocol(String::from("uncentral"), |_id, req| {
+                let path = req.uri().path();
+                if let Some((bytes, mime)) = embedded_web_asset(path) {
+                    Response::builder()
+                        .status(200)
+                        .header("Content-Type", mime)
+                        .header("Cache-Control", "no-cache")
+                        .body(Cow::Borrowed(bytes))
+                        .unwrap_or_else(|_| Response::new(Cow::Borrowed(b"")))
+                } else if let Some((bytes, mime)) = embedded_web_asset("index.html") {
+                    Response::builder()
+                        .status(200)
+                        .header("Content-Type", mime)
+                        .header("Cache-Control", "no-cache")
+                        .body(Cow::Borrowed(bytes))
+                        .unwrap_or_else(|_| Response::new(Cow::Borrowed(b"")))
+                } else {
+                    Response::builder()
+                        .status(404)
+                        .header("Content-Type", "text/plain; charset=utf-8")
+                        .body(Cow::Borrowed(b"Not Found".as_slice()))
+                        .unwrap_or_else(|_| Response::new(Cow::Borrowed(b"")))
+                }
+            })
+            .with_navigation_handler(|url| {
+                // Keep the WebView sandboxed to its embedded bundle origin so untrusted web pages
+                // never share the native `window.ipc` privilege boundary.
+                url.starts_with("uncentral://localhost")
+                    || url.starts_with("http://uncentral.localhost")
+                    || url.starts_with("https://uncentral.localhost")
+                    || url == "about:blank"
+            })
+            .with_ipc_handler(move |req| {
+                let body = req.body();
+                match serde_json::from_str::<InboundWebMessage>(body) {
+                    Ok(InboundWebMessage::Ready) => {
+                        let _ = ipc_proxy.send_event(UserEvent::WebViewReady);
+                    }
+                    Ok(InboundWebMessage::SetSharing { enabled }) => {
+                        let _ = ipc_proxy
+                            .send_event(UserEvent::WebAction(UiAction::SetSharing(enabled)));
+                    }
+                    Ok(InboundWebMessage::SetStrength { strength }) => {
+                        let parsed = match strength.as_str() {
+                            "gentle" => Some(SeedingStrength::Gentle),
+                            "balanced" => Some(SeedingStrength::Balanced),
+                            "helpful" => Some(SeedingStrength::Helpful),
+                            _ => None,
+                        };
+                        if let Some(s) = parsed {
+                            let _ = ipc_proxy
+                                .send_event(UserEvent::WebAction(UiAction::SetStrength(s)));
+                        }
+                    }
+                    Ok(InboundWebMessage::SetStealth { enabled }) => {
+                        let _ = ipc_proxy
+                            .send_event(UserEvent::WebAction(UiAction::SetStealth(enabled)));
+                    }
+                    Ok(InboundWebMessage::SetModelSeeding { id, enabled }) => {
+                        let _ = ipc_proxy.send_event(UserEvent::WebAction(
+                            UiAction::SetModelSeeding(id, enabled),
+                        ));
+                    }
+                    Ok(InboundWebMessage::Rescan) => {
+                        let _ = ipc_proxy.send_event(UserEvent::WebAction(UiAction::RescanNow));
+                    }
+                    Ok(InboundWebMessage::Panic) => {
+                        let _ = ipc_proxy.send_event(UserEvent::WebAction(UiAction::PanicStop));
+                    }
+                    Err(err) => {
+                        debug!(error = %err, "ignored unrecognized webview IPC payload");
+                    }
+                }
+            })
+            .with_url("uncentral://localhost/")
+            .build(&window)
+            .context("mounting native OS WebView")?;
+
+        if visible {
+            window.focus_window();
+        }
+
+        Ok(Self { window, webview })
+    }
+
+    pub fn id(&self) -> WindowId {
+        self.window.id()
+    }
+
+    pub fn show_and_focus(&self) {
+        self.window.set_visible(true);
+        self.window.set_minimized(false);
+        self.window.focus_window();
+    }
+
+    pub fn hide(&self) {
+        self.window.set_visible(false);
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(clippy::unused_self))]
+    pub fn handle_resize(&self, size: PhysicalSize<u32>) {
+        #[cfg(target_os = "linux")]
+        {
+            use wry::Rect;
+            use wry::dpi::{PhysicalPosition, Size};
+            let _ = self.webview.set_bounds(Rect {
+                position: PhysicalPosition::new(0, 0).into(),
+                size: Size::Physical(size),
+            });
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = size;
+        }
+    }
+
+    /// Pushes the latest serialized [`DesktopSnapshot`] JSON directly into the Svelte 5 runtime.
+    pub fn push_snapshot_json(&self, snapshot_json: &str) {
+        let script = format!(
+            "if (window.__uncentralApplySnapshot) {{ window.__uncentralApplySnapshot({snapshot_json}); }} else {{ window.__uncentralLatestSnapshot = {snapshot_json}; }}"
+        );
+        if let Err(err) = self.webview.evaluate_script(&script) {
+            warn!(error = %err, "failed to push snapshot into desktop webview");
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn pump_gtk_events() {
+    while gtk::events_pending() {
+        gtk::main_iteration_do(false);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn pump_gtk_events() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embeds_index_html_for_desktop_webview() {
+        let (bytes, mime) = embedded_web_asset("index.html").expect("index.html embedded");
+        assert_eq!(mime, "text/html; charset=utf-8");
+        assert!(bytes.len() > 64);
+    }
+}

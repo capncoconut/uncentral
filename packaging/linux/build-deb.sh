@@ -46,7 +46,7 @@ Section: net
 Priority: optional
 Architecture: ${DEB_ARCH}
 Maintainer: Uncentral Contributors <https://github.com/wrong-nebula/uncentral>
-Depends: libc6, libgtk-3-0, libayatana-appindicator3-1 | libappindicator3-1, libdbus-1-3
+Depends: libc6, libgtk-3-0, libwebkit2gtk-4.1-0, libayatana-appindicator3-1 | libappindicator3-1, libdbus-1-3
 Homepage: https://github.com/wrong-nebula/uncentral
 Description: Setup-free decentralized P2P seeder and tray app for open-weight AI models
  Automatically detects local Hugging Face, Ollama, MLX, and LM Studio models,

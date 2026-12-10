@@ -1,11 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-//! `uncentral`: setup-free, pure-native cross-platform system tray / menu bar application.
-//!
-//! Launches in <300 ms with zero configuration, zero accounts, and zero technical jargon.
+//! `uncentral`: setup-free, pure-native cross-platform system tray / menu bar application
+//! with an embedded native OS WebView (`wry`) hosting the Svelte 5 + OpenMono desktop UI.
 
 mod controller;
 mod icons;
+mod webview;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -21,31 +21,66 @@ use tray_icon::menu::{
 use tray_icon::{TrayIcon, TrayIconBuilder};
 use uncentral_core::{NetworkMode, SeedingStrength, format_bytes_human};
 use uncentral_platform::verify_self_integrity;
+use webview::{DesktopWindow, pump_gtk_events};
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::window::WindowId;
 
 #[derive(Debug, Clone)]
-enum UserEvent {
+pub(crate) enum UserEvent {
     RefreshTray,
     MenuTriggered(MenuId),
+    WebViewReady,
+    WebAction(UiAction),
 }
 
 struct TrayApp {
     tray_icon: Option<TrayIcon>,
+    window: Option<DesktopWindow>,
+    open_window_on_start: bool,
+    proxy: EventLoopProxy<UserEvent>,
     view_state: Arc<Mutex<TrayViewModel>>,
     action_tx: mpsc::Sender<UiAction>,
     id_map: HashMap<MenuId, UiAction>,
 }
 
 impl TrayApp {
-    fn rebuild_menu_and_icon(&mut self) {
-        let vm = self
-            .view_state
+    fn snapshot_view_model(&self) -> TrayViewModel {
+        self.view_state
             .lock()
-            .expect("view_state lock poisoned")
-            .clone();
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn push_state_to_webview(&self, vm: &TrayViewModel) {
+        if let Some(ref win) = self.window {
+            let json = vm.to_desktop_snapshot_json();
+            win.push_snapshot_json(&json);
+        }
+    }
+
+    fn open_or_focus_window(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(ref win) = self.window {
+            win.show_and_focus();
+            let vm = self.snapshot_view_model();
+            self.push_state_to_webview(&vm);
+            return;
+        }
+        match DesktopWindow::create(event_loop, &self.proxy, true) {
+            Ok(win) => {
+                let vm = self.snapshot_view_model();
+                win.push_snapshot_json(&vm.to_desktop_snapshot_json());
+                self.window = Some(win);
+            }
+            Err(err) => {
+                error!(error = %err, "failed to open native Uncentral window");
+            }
+        }
+    }
+
+    fn rebuild_menu_and_icon(&mut self) {
+        let vm = self.snapshot_view_model();
 
         let (menu, id_map) = build_native_menu(&vm);
         self.id_map = id_map;
@@ -65,14 +100,24 @@ impl TrayApp {
                 Err(err) => error!(error = %err, "failed to create native system tray icon"),
             }
         }
+
+        self.push_state_to_webview(&vm);
     }
 }
 
 impl ApplicationHandler<UserEvent> for TrayApp {
-    fn resumed(&mut self, _event_loop: &ActiveEventLoop) {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.tray_icon.is_none() {
             self.rebuild_menu_and_icon();
         }
+        if self.open_window_on_start && self.window.is_none() {
+            self.open_window_on_start = false;
+            self.open_or_focus_window(event_loop);
+        }
+    }
+
+    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+        pump_gtk_events();
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
@@ -80,12 +125,30 @@ impl ApplicationHandler<UserEvent> for TrayApp {
             UserEvent::RefreshTray => {
                 self.rebuild_menu_and_icon();
             }
+            UserEvent::WebViewReady => {
+                let vm = self.snapshot_view_model();
+                self.push_state_to_webview(&vm);
+            }
+            UserEvent::WebAction(action) => {
+                let is_quit = matches!(action, UiAction::Quit);
+                let _ = self.action_tx.try_send(action);
+                if is_quit {
+                    event_loop.exit();
+                }
+            }
             UserEvent::MenuTriggered(id) => {
                 if let Some(action) = self.id_map.get(&id).cloned() {
-                    let is_quit = matches!(action, UiAction::Quit);
-                    let _ = self.action_tx.try_send(action);
-                    if is_quit {
-                        event_loop.exit();
+                    match action {
+                        UiAction::OpenMainWindow => {
+                            self.open_or_focus_window(event_loop);
+                        }
+                        other => {
+                            let is_quit = matches!(other, UiAction::Quit);
+                            let _ = self.action_tx.try_send(other);
+                            if is_quit {
+                                event_loop.exit();
+                            }
+                        }
                     }
                 }
             }
@@ -95,9 +158,23 @@ impl ApplicationHandler<UserEvent> for TrayApp {
     fn window_event(
         &mut self,
         _event_loop: &ActiveEventLoop,
-        _window_id: WindowId,
-        _event: WindowEvent,
+        window_id: WindowId,
+        event: WindowEvent,
     ) {
+        if let Some(ref win) = self.window
+            && win.id() == window_id
+        {
+            match event {
+                WindowEvent::CloseRequested => {
+                    // Hide back to menu bar / system tray instead of quitting the background seeder.
+                    win.hide();
+                }
+                WindowEvent::Resized(size) => {
+                    win.handle_resize(size);
+                }
+                _ => {}
+            }
+        }
     }
 }
 
@@ -105,7 +182,13 @@ fn build_native_menu(vm: &TrayViewModel) -> (Menu, HashMap<MenuId, UiAction>) {
     let menu = Menu::new();
     let mut map = HashMap::new();
 
-    // Non-clickable status summary header
+    // Primary window opener (opens / focuses the embedded Svelte + OpenMono desktop window)
+    let open_ui = MenuItem::new("Open Uncentral", true, None);
+    map.insert(open_ui.id().clone(), UiAction::OpenMainWindow);
+    let _ = menu.append(&open_ui);
+    let _ = menu.append(&PredefinedMenuItem::separator());
+
+    // Non-clickable live status summary header
     let header = MenuItem::new(&vm.headline, false, None);
     let reason = MenuItem::new(&vm.adaptive_reason, false, None);
     let stats = MenuItem::new(
@@ -140,7 +223,7 @@ fn build_native_menu(vm: &TrayViewModel) -> (Menu, HashMap<MenuId, UiAction>) {
             SeedingStrength::Balanced,
         ),
         (
-            "Helpful — faster sharing while away & overnight",
+            "Helpful — faster sharing while away and overnight",
             SeedingStrength::Helpful,
         ),
     ] {
@@ -153,7 +236,15 @@ fn build_native_menu(vm: &TrayViewModel) -> (Menu, HashMap<MenuId, UiAction>) {
     // Detected models submenu with per-model toggles + Verified / License badges
     let models_menu = Submenu::new(format!("Local Models ({})", vm.models.len()), true);
     if vm.models.is_empty() {
-        let empty = MenuItem::new("No local open-weight models detected yet", false, None);
+        let empty = MenuItem::new(
+            if vm.scanning {
+                "Scanning local model caches…"
+            } else {
+                "No local open-weight models detected yet"
+            },
+            false,
+            None,
+        );
         let _ = models_menu.append(&empty);
     } else {
         for m in &vm.models {
@@ -204,7 +295,12 @@ fn build_native_menu(vm: &TrayViewModel) -> (Menu, HashMap<MenuId, UiAction>) {
 
     let _ = menu.append(&PredefinedMenuItem::separator());
 
-    let panic = MenuItem::new("Panic Stop (Kill Seeder & Wipe Transient Data)", true, None);
+    // Avoid `&` in menu labels because muda interprets `&` as a keyboard mnemonic accelerator.
+    let panic = MenuItem::new(
+        "Panic Stop (Kill Seeder and Wipe Transient Data)",
+        true,
+        None,
+    );
     map.insert(panic.id().clone(), UiAction::PanicStop);
     let _ = menu.append(&panic);
 
@@ -224,10 +320,15 @@ fn main() -> Result<()> {
         .with_target(false)
         .init();
 
+    let start_in_background = std::env::args().any(|a| a == "--background" || a == "--tray-only");
+
     // Fail-closed runtime binary self-integrity verification before unlocking KeyVault
     verify_self_integrity().context("Uncentral integrity check failed — exiting fail-closed")?;
 
-    info!("starting Uncentral native menu bar / system tray app");
+    info!(
+        background = start_in_background,
+        "starting Uncentral native menu bar / system tray app"
+    );
 
     let mut builder = EventLoop::<UserEvent>::with_user_event();
     #[cfg(target_os = "macos")]
@@ -239,7 +340,9 @@ fn main() -> Result<()> {
     event_loop.set_control_flow(ControlFlow::Wait);
 
     let proxy_ui = event_loop.create_proxy();
+    let proxy_err = event_loop.create_proxy();
     let proxy_menu = event_loop.create_proxy();
+    let proxy_window = event_loop.create_proxy();
 
     // Forward native menu click events directly onto the winit event loop
     MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
@@ -257,15 +360,30 @@ fn main() -> Result<()> {
             .thread_name("uncentral-core")
             .build()
             .expect("failed to build Tokio runtime");
-        if let Err(err) = rt.block_on(run_control_plane(action_rx, bg_view, move || {
-            let _ = proxy_ui.send_event(UserEvent::RefreshTray);
-        })) {
+        if let Err(err) = rt.block_on(run_control_plane(
+            action_rx,
+            Arc::clone(&bg_view),
+            move || {
+                let _ = proxy_ui.send_event(UserEvent::RefreshTray);
+            },
+        )) {
             error!(error = %err, "control plane exited with error");
+            let mut vm = bg_view
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            vm.headline = String::from("Uncentral · Startup error");
+            vm.adaptive_reason = err.to_string();
+            vm.scanning = false;
+            drop(vm);
+            let _ = proxy_err.send_event(UserEvent::RefreshTray);
         }
     });
 
     let mut app = TrayApp {
         tray_icon: None,
+        window: None,
+        open_window_on_start: !start_in_background,
+        proxy: proxy_window,
         view_state,
         action_tx,
         id_map: HashMap::new(),
