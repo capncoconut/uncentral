@@ -239,21 +239,37 @@ async fn handle_http_connection(stream: TcpStream, ctx: Arc<MirrorContext>) -> R
 
     let mut range_header: Option<String> = None;
     let mut total_header_bytes = n;
-    loop {
-        let mut line = String::new();
-        let read = reader.read_line(&mut line).await?;
-        total_header_bytes += read;
-        if read == 0 || line == "\r\n" || line == "\n" || total_header_bytes > MAX_HEADER_BYTES {
-            break;
-        }
-        if let Some((k, v)) = line.split_once(':')
-            && k.trim().eq_ignore_ascii_case("range")
-        {
-            range_header = Some(v.trim().to_owned());
+    let mut headers_too_large = total_header_bytes > MAX_HEADER_BYTES;
+    if !headers_too_large {
+        loop {
+            let mut line = String::new();
+            let read = reader.read_line(&mut line).await?;
+            total_header_bytes += read;
+            if total_header_bytes > MAX_HEADER_BYTES {
+                headers_too_large = true;
+                break;
+            }
+            if read == 0 || line == "\r\n" || line == "\n" {
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':')
+                && k.trim().eq_ignore_ascii_case("range")
+            {
+                range_header = Some(v.trim().to_owned());
+            }
         }
     }
 
     let stream = reader.get_mut();
+    if headers_too_large {
+        return write_json_response(
+            stream,
+            431,
+            &json!({"error": "request header fields too large"}),
+            method == "HEAD",
+        )
+        .await;
+    }
     let head_only = method == "HEAD";
     if method != "GET" && !head_only {
         return write_json_response(
@@ -482,26 +498,29 @@ async fn serve_local_file(
     let mut file = tokio::fs::File::open(disk_path).await?;
     let total_len = file.metadata().await?.len();
 
-    let (status_line, start, end) = if let Some(rh) = range_header {
-        if let Some((s, e)) = parse_byte_range(rh, total_len) {
-            ("HTTP/1.1 206 Partial Content", s, e)
-        } else {
-            // RFC 9110 §14.1.2: unsatisfiable Range MUST return 416 with `Content-Range: bytes */<len>`.
-            let header = format!(
-                "HTTP/1.1 416 Range Not Satisfiable\r\n\
+    let (status_line, start, end) =
+        match range_header.map(|rh| parse_range_directive(rh, total_len)) {
+            Some(RangeDirective::Satisfiable(s, e)) => ("HTTP/1.1 206 Partial Content", s, e),
+            Some(RangeDirective::Unsatisfiable) => {
+                // RFC 9110 §14.1.2: unsatisfiable `bytes=` range MUST return 416 with `bytes */<len>`.
+                let header = format!(
+                    "HTTP/1.1 416 Range Not Satisfiable\r\n\
                  Content-Range: bytes */{total_len}\r\n\
                  Content-Length: 0\r\n\
                  Connection: close\r\n\r\n"
-            );
-            stream.write_all(header.as_bytes()).await?;
-            stream.flush().await?;
-            return Ok(());
-        }
-    } else if total_len == 0 {
-        ("HTTP/1.1 200 OK", 0, 0)
-    } else {
-        ("HTTP/1.1 200 OK", 0, total_len - 1)
-    };
+                );
+                stream.write_all(header.as_bytes()).await?;
+                stream.flush().await?;
+                return Ok(());
+            }
+            None | Some(RangeDirective::Ignore) => {
+                if total_len == 0 {
+                    ("HTTP/1.1 200 OK", 0, 0)
+                } else {
+                    ("HTTP/1.1 200 OK", 0, total_len - 1)
+                }
+            }
+        };
 
     let content_len = if total_len == 0 { 0 } else { end - start + 1 };
     let mut headers = format!(
@@ -552,6 +571,7 @@ async fn write_json_response(
         400 => "Bad Request",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        431 => "Request Header Fields Too Large",
         _ => "Error",
     };
     let bytes = serde_json::to_vec(body)?;
@@ -568,6 +588,31 @@ async fn write_json_response(
     }
     stream.flush().await?;
     Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RangeDirective {
+    /// Valid single `bytes=` sub-range `[start, end]`.
+    Satisfiable(u64, u64),
+    /// Syntactically valid single `bytes=` range that cannot be satisfied for `total_len`.
+    Unsatisfiable,
+    /// Unknown range unit (e.g. `items=0-5`) or unsupported multi-range (`bytes=0-3, 10-13`):
+    /// RFC 9110 §14.1.2 / §14.2 requires ignoring the Range header and serving `200 OK`.
+    Ignore,
+}
+
+fn parse_range_directive(header: &str, total_len: u64) -> RangeDirective {
+    let trimmed = header.trim();
+    let Some(spec) = trimmed.strip_prefix("bytes=") else {
+        return RangeDirective::Ignore;
+    };
+    if spec.contains(',') {
+        return RangeDirective::Ignore;
+    }
+    match parse_byte_range(trimmed, total_len) {
+        Some((s, e)) => RangeDirective::Satisfiable(s, e),
+        None => RangeDirective::Unsatisfiable,
+    }
 }
 
 fn parse_byte_range(header: &str, total_len: u64) -> Option<(u64, u64)> {

@@ -8,6 +8,7 @@ mod p2p_model;
 mod points_model;
 mod security_model;
 mod storage_model;
+mod swarm_model;
 
 use tear_host::{ErasedTest, serve_tests};
 
@@ -22,7 +23,9 @@ fn main() {
         Box::new(adaptive_model::AdaptiveBudgetTest),
         Box::new(security_model::SecurityBoundariesTest),
         Box::new(mirror_model::HfMirrorTest),
+        Box::new(mirror_model::HfMirrorConcurrentTest),
         Box::new(p2p_model::P2pNatTest),
+        Box::new(swarm_model::NativeSwarmTest),
     ];
     if let Err(err) = serve_tests(tests) {
         eprintln!("uncentral-tear-models host error: {err}");

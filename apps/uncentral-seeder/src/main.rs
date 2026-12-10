@@ -8,17 +8,15 @@
 //!   args) and removes it from process env immediately.
 //! - Has zero access to OS Keychain, Ed25519 identity private keys, or the encrypted proof database.
 
-mod native_swarm;
-
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use native_swarm::NativeSwarmEngine;
 use tracing::{error, info};
 use uncentral_ipc::{IPC_TOKEN_ENV, SeederCommand, SeederEvent, read_frame, write_frame};
 use uncentral_platform::{apply_seeder_process_hardening, verify_self_integrity};
+use uncentral_seeder::native_swarm::NativeSwarmEngine;
 use uncentral_torrent_api::{DownloadSpec, EngineBudget, SeedSpec, TorrentEngine};
 
 #[derive(Debug, Parser)]

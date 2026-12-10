@@ -61,6 +61,7 @@ struct ActiveSeed {
     slices: Vec<MappedSlice>,
     info_bytes: Vec<u8>,
     super_seeding: bool,
+    revoked: AtomicBool,
     uploaded_bytes: AtomicU64,
     connected_peers: AtomicU64,
     estimated_seeders: AtomicU64,
@@ -78,7 +79,11 @@ impl ActiveSeed {
 
     /// Reads `[piece_idx * piece_length + begin .. + len]` directly from the read-only local files.
     fn read_block(&self, piece_idx: u32, begin: u32, len: usize) -> Option<Vec<u8>> {
-        if len == 0 || len > MAX_BLOCK_REQUEST_BYTES {
+        if len == 0 || len > MAX_BLOCK_REQUEST_BYTES || self.piece_length == 0 {
+            return None;
+        }
+        // BEP-3: a block request MUST NOT cross a piece boundary (`begin + len <= piece_length`).
+        if u64::from(begin).checked_add(len as u64)? > self.piece_length {
             return None;
         }
         let abs_offset = u64::from(piece_idx)
@@ -143,6 +148,16 @@ pub struct NativeSwarmEngine {
     state: Arc<SharedState>,
     listen_port: u16,
     udp_control_tx: watch::Sender<bool>,
+    bg_tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for NativeSwarmEngine {
+    fn drop(&mut self) {
+        let _ = self.udp_control_tx.send(false);
+        for h in &self.bg_tasks {
+            h.abort();
+        }
+    }
 }
 
 impl NativeSwarmEngine {
@@ -185,7 +200,7 @@ impl NativeSwarmEngine {
 
         // Spawn TCP BitTorrent Peer Wire server (enforces Stealth drop + max_connections)
         let tcp_state = Arc::clone(&state);
-        tokio::spawn(async move {
+        let tcp_task = tokio::spawn(async move {
             loop {
                 match listener.accept().await {
                     Ok((stream, addr)) => {
@@ -230,13 +245,13 @@ impl NativeSwarmEngine {
         // Spawn BEP-14 LSD LAN announcer (exits/drops UDP socket whenever Stealth disables UDP)
         let lsd_state = Arc::clone(&state);
         let lsd_udp_rx = udp_control_rx.clone();
-        tokio::spawn(async move {
+        let lsd_task = tokio::spawn(async move {
             run_lsd_beacon_loop(lsd_state, listen_port, lsd_udp_rx).await;
         });
 
         // Spawn WAN NAT-PMP/UPnP port mapper + BEP-5 DHT `announce_peer` loop (0 sockets in Stealth)
         let wan_state = Arc::clone(&state);
-        tokio::spawn(async move {
+        let wan_task = tokio::spawn(async move {
             run_wan_dht_and_nat_loop(wan_state, listen_port, udp_control_rx).await;
         });
 
@@ -248,6 +263,7 @@ impl NativeSwarmEngine {
             state,
             listen_port,
             udp_control_tx,
+            bg_tasks: vec![tcp_task, lsd_task, wan_task],
         })
     }
 
@@ -393,9 +409,16 @@ impl TorrentEngine for NativeSwarmEngine {
     fn set_network_mode(&self, mode: NetworkMode) -> Result<(), TorrentEngineError> {
         let is_stealth = matches!(mode, NetworkMode::Stealth(_));
         if let NetworkMode::Stealth(ref cfg) = mode {
-            if cfg.socks5_proxy.is_none() && cfg.vpn_interface.is_none() {
+            let has_vpn = cfg
+                .vpn_interface
+                .as_deref()
+                .is_some_and(|v| !v.trim().is_empty());
+            if cfg.socks5_proxy.is_some() {
+                cfg.normalized_socks5h_proxy()
+                    .map_err(|e| TorrentEngineError::StealthBlocked(e.to_owned()))?;
+            } else if !has_vpn {
                 return Err(TorrentEngineError::StealthBlocked(String::from(
-                    "stealth mode requires a SOCKS5 proxy or VPN interface",
+                    "stealth mode requires a valid SOCKS5 proxy or VPN interface",
                 )));
             }
         }
@@ -433,6 +456,7 @@ impl TorrentEngine for NativeSwarmEngine {
             slices,
             info_bytes,
             super_seeding: spec.super_seeding,
+            revoked: AtomicBool::new(false),
             uploaded_bytes: AtomicU64::new(0),
             connected_peers: AtomicU64::new(0),
             estimated_seeders: AtomicU64::new(1),
@@ -440,24 +464,35 @@ impl TorrentEngine for NativeSwarmEngine {
             recent_peers: Mutex::new(Vec::new()),
         });
 
+        // Lock ordering: `seeds_by_model_id` -> `seeds_by_wire_hash` (matches `remove_seed`).
+        // If `model_id` is replaced with a different infohash, revoke & evict its old wire hashes.
+        let mut by_model = self
+            .state
+            .seeds_by_model_id
+            .lock()
+            .expect("seeds_by_model_id lock poisoned");
+        let prev = by_model.insert(spec.model_id, Arc::clone(&seed));
+
         let mut by_wire = self
             .state
             .seeds_by_wire_hash
             .lock()
             .expect("seeds_by_wire_hash lock poisoned");
+        if let Some(old_seed) = prev {
+            old_seed.revoked.store(true, Ordering::Release);
+            if let Some(v1) = old_seed.infohash.v1 {
+                by_wire.remove(v1.as_bytes());
+            }
+            if let Some(v2) = old_seed.infohash.v2 {
+                by_wire.remove(v2.truncated_v1_compat().as_bytes());
+            }
+        }
         if let Some(v1) = spec.infohash.v1 {
             by_wire.insert(*v1.as_bytes(), Arc::clone(&seed));
         }
         if let Some(v2) = spec.infohash.v2 {
             by_wire.insert(*v2.truncated_v1_compat().as_bytes(), Arc::clone(&seed));
         }
-        drop(by_wire);
-
-        self.state
-            .seeds_by_model_id
-            .lock()
-            .expect("seeds_by_model_id lock poisoned")
-            .insert(spec.model_id, seed);
         Ok(())
     }
 
@@ -469,6 +504,7 @@ impl TorrentEngine for NativeSwarmEngine {
             .expect("seeds_by_model_id lock poisoned")
             .remove(model_id);
         if let Some(seed) = removed {
+            seed.revoked.store(true, Ordering::Release);
             let mut by_wire = self
                 .state
                 .seeds_by_wire_hash
@@ -659,13 +695,16 @@ async fn handle_peer_connection(
     let mut peer_ut_metadata_id: u8 = LOCAL_UT_METADATA_ID;
 
     loop {
-        if state.stealth_active.load(Ordering::Acquire) {
+        if state.stealth_active.load(Ordering::Acquire) || seed.revoked.load(Ordering::Acquire) {
             break;
         }
         let mut len_buf = [0u8; 4];
         match tokio::time::timeout(PEER_IDLE_READ_TIMEOUT, stream.read_exact(&mut len_buf)).await {
             Ok(Ok(_)) => {}
             _ => break,
+        }
+        if state.stealth_active.load(Ordering::Acquire) || seed.revoked.load(Ordering::Acquire) {
+            break;
         }
         let msg_len = u32::from_be_bytes(len_buf) as usize;
         if msg_len == 0 {
@@ -680,6 +719,18 @@ async fn handle_peer_connection(
             .map_err(|_| {
                 std::io::Error::new(std::io::ErrorKind::TimedOut, "peer frame read timeout")
             })??;
+
+        // Re-check revocation, Stealth, and pause before servicing any inbound message
+        let cur_budget = *state
+            .budget
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.stealth_active.load(Ordering::Acquire)
+            || seed.revoked.load(Ordering::Acquire)
+            || cur_budget.paused
+        {
+            break;
+        }
 
         match payload.as_slice() {
             // BEP-10 extended handshake: capture peer's `ut_metadata` & `ut_pex` extension IDs

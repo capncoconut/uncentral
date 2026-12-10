@@ -57,9 +57,38 @@ interface RawNostrEvent {
   sig: string;
 }
 
-function getTag(tags: string[][], key: string): string | undefined {
-  const row = tags.find((t) => t[0] === key);
-  return row?.[1];
+function getTag(tags: unknown, key: string): string | undefined {
+  if (!Array.isArray(tags)) return undefined;
+  for (const row of tags) {
+    if (Array.isArray(row) && row[0] === key && typeof row[1] === "string") {
+      return row[1];
+    }
+  }
+  return undefined;
+}
+
+function parseSafeWssRelayUrl(raw: string): string | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed || /\s/.test(trimmed)) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    if (
+      parsed.protocol !== "wss:" ||
+      !parsed.hostname ||
+      parsed.username !== "" ||
+      parsed.password !== ""
+    ) {
+      return undefined;
+    }
+    return trimmed;
+  } catch {
+    return undefined;
+  }
+}
+
+function canonicalMagnetKey(magnetUri: string): string {
+  const match = magnetUri.match(/xt=urn:(?:btih|btmh):([a-fA-F0-9]+)/i);
+  return match ? match[1].toLowerCase() : magnetUri;
 }
 
 function parseSafeSizeBytes(raw: string | undefined): number {
@@ -91,7 +120,7 @@ function parseSafeWebSeedUrl(raw: string | undefined): string | undefined {
 }
 
 export function parseNip94Event(ev: RawNostrEvent): CatalogModel | null {
-  if (ev.kind !== 1063) return null;
+  if (!ev || typeof ev !== "object" || ev.kind !== 1063 || !Array.isArray(ev.tags)) return null;
   const magnetUri = getTag(ev.tags, "magnet");
   if (!magnetUri || !magnetUri.startsWith("magnet:?xt=urn:bt")) return null;
 
@@ -128,15 +157,22 @@ export function subscribeCatalog(
 
   const sockets: WebSocket[] = [];
   const seen = new Set<string>();
+  let disposed = false;
 
   for (const relay of relays) {
-    onStatus(relay, "connecting");
+    const safeRelay = parseSafeWssRelayUrl(relay);
+    if (!safeRelay) {
+      onStatus(relay, "closed");
+      continue;
+    }
+    onStatus(safeRelay, "connecting");
     try {
-      const ws = new WebSocket(relay);
+      const ws = new WebSocket(safeRelay);
       sockets.push(ws);
 
       ws.onopen = () => {
-        onStatus(relay, "connected");
+        if (disposed) return;
+        onStatus(safeRelay, "connected");
         ws.send(
           JSON.stringify([
             "REQ",
@@ -147,12 +183,20 @@ export function subscribeCatalog(
       };
 
       ws.onmessage = (msg) => {
+        if (disposed) return;
         try {
           const frame = JSON.parse(String(msg.data));
-          if (Array.isArray(frame) && frame[0] === "EVENT" && frame[2]) {
+          if (
+            Array.isArray(frame) &&
+            frame[0] === "EVENT" &&
+            frame[1] === "uncentral-web" &&
+            frame[2] &&
+            typeof frame[2] === "object"
+          ) {
             const parsed = parseNip94Event(frame[2] as RawNostrEvent);
-            if (parsed && !seen.has(parsed.magnetUri)) {
-              seen.add(parsed.magnetUri);
+            const dedupKey = parsed ? canonicalMagnetKey(parsed.magnetUri) : null;
+            if (parsed && dedupKey && !seen.has(dedupKey)) {
+              seen.add(dedupKey);
               onModel(parsed);
             }
           }
@@ -161,15 +205,24 @@ export function subscribeCatalog(
         }
       };
 
-      ws.onclose = () => onStatus(relay, "closed");
-      ws.onerror = () => onStatus(relay, "closed");
+      ws.onclose = () => {
+        if (!disposed) onStatus(safeRelay, "closed");
+      };
+      ws.onerror = () => {
+        if (!disposed) onStatus(safeRelay, "closed");
+      };
     } catch {
-      onStatus(relay, "closed");
+      if (!disposed) onStatus(safeRelay, "closed");
     }
   }
 
   return () => {
+    disposed = true;
     for (const ws of sockets) {
+      ws.onopen = null;
+      ws.onmessage = null;
+      ws.onclose = null;
+      ws.onerror = null;
       try {
         ws.close();
       } catch {

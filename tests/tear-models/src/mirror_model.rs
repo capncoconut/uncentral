@@ -31,6 +31,8 @@ pub enum MirrorAction {
     GetQuarantinedDatasetApi,
     GetQuarantinedDatasetFile,
     PostHealth,
+    GetOversizedHeaders,
+    GetApiWithQuery,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -71,10 +73,18 @@ impl MirrorApp {
             let mut raw = Vec::new();
             stream.read_to_end(&mut raw).await.expect("read resp");
 
-            let split = raw
-                .windows(4)
-                .position(|w| w == b"\r\n\r\n")
-                .expect("HTTP header separator");
+            let split = match raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                Some(i) => i,
+                None => {
+                    return MirrorReply {
+                        status: 0,
+                        body_len: raw.len(),
+                        body_utf8: String::from_utf8_lossy(&raw).into_owned(),
+                        content_range: None,
+                        content_length_header: None,
+                    };
+                }
+            };
             let head_str = String::from_utf8_lossy(&raw[..split]).into_owned();
             let body = &raw[split + 4..];
 
@@ -222,6 +232,45 @@ impl Host for MirrorHost {
                 app.raw_request("GET", "/datasets/evil/bad-ds/resolve/main/loader.py", None)
             }
             MirrorAction::PostHealth => app.raw_request("POST", "/health", None),
+            MirrorAction::GetOversizedHeaders => {
+                let addr = app.addr;
+                app.rt.block_on(async move {
+                    let mut stream = TcpStream::connect(addr).await.expect("connect mirror");
+                    let mut req = String::from("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n");
+                    // Send > 40 KiB of headers (exceeding MAX_HEADER_BYTES = 32 KiB)
+                    for i in 0..40 {
+                        req.push_str(&format!("X-Pad-{i}: {}\r\n", "A".repeat(1024)));
+                    }
+                    req.push_str("Connection: close\r\n\r\n");
+                    let _ = stream.write_all(req.as_bytes()).await;
+                    let _ = stream.flush().await;
+                    let mut raw = Vec::new();
+                    let _ = stream.read_to_end(&mut raw).await;
+                    let status = raw
+                        .windows(4)
+                        .position(|w| w == b"\r\n\r\n")
+                        .and_then(|s| {
+                            String::from_utf8_lossy(&raw[..s])
+                                .lines()
+                                .next()
+                                .and_then(|l| l.split_whitespace().nth(1))
+                                .and_then(|c| c.parse::<u16>().ok())
+                        })
+                        .unwrap_or(0);
+                    MirrorReply {
+                        status,
+                        body_len: 0,
+                        body_utf8: String::new(),
+                        content_range: None,
+                        content_length_header: None,
+                    }
+                })
+            }
+            MirrorAction::GetApiWithQuery => app.raw_request(
+                "GET",
+                "/api/models/org/clean--model?expand=1&blobs=true",
+                None,
+            ),
         };
         Ok(rep)
     }
@@ -400,6 +449,120 @@ impl Test for HfMirrorTest {
             MirrorAction::PostHealth => {
                 expect_eq!("post-405", rep.status, 405);
             }
+            MirrorAction::GetOversizedHeaders => {
+                expect_eq!("oversized-headers-431", rep.status, 431);
+            }
+            MirrorAction::GetApiWithQuery => {
+                expect_eq!("api-query-200", rep.status, 200);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Wave 2 concurrent/edge-case HTTP model for `LocalHfMirror` (`concurrency: 4`):
+/// tests oversized headers (431), unknown range unit (`items=0-5` -> 200 per RFC 9110 §14.1.2),
+/// multi-range (`bytes=0-3, 10-13` -> 200 full body, never silently truncated 206),
+/// and concurrent GET/HEAD/API traffic on one shared loopback server.
+pub struct HfMirrorConcurrentTest;
+
+impl Test for HfMirrorConcurrentTest {
+    type State = ();
+    type Action = MirrorAction;
+
+    fn info(&self) -> TestInfo {
+        TestInfo {
+            id: "hf-mirror-concurrent".to_owned(),
+            description: Some(
+                "Concurrent LocalHfMirror HTTP/1.1: 431 oversized headers, RFC 9110 range units/multi-range, and 4-way load"
+                    .to_owned(),
+            ),
+            max_steps: Some(10),
+            bug: None,
+            services: None,
+            hosts: vec!["mirror".to_owned()],
+            concurrency: Some(4),
+            allow_pending: None,
+            processes: None,
+        }
+    }
+
+    fn hosts(&self) -> Hosts {
+        Hosts::new().host("mirror", MirrorHost)
+    }
+
+    fn state(&self) {}
+
+    fn choices(&self, _w: &World<'_, ()>) -> Vec<Choice<MirrorAction>> {
+        vec![
+            Choice::exact(MirrorAction::GetOversizedHeaders).weight(2),
+            Choice::exact(MirrorAction::GetFileRange {
+                header: String::from("items=0-5"),
+            })
+            .weight(2),
+            Choice::exact(MirrorAction::GetFileRange {
+                header: String::from("bytes=0-3, 10-13"),
+            })
+            .weight(2),
+            Choice::exact(MirrorAction::GetFileRange {
+                header: String::from("bytes=4-9"),
+            }),
+            Choice::exact(MirrorAction::GetApiWithQuery),
+            Choice::exact(MirrorAction::HeadApiModel),
+            Choice::exact(MirrorAction::GetFileFull),
+        ]
+    }
+
+    fn act(&self, w: &mut World<'_, ()>, action: MirrorAction) -> Result<(), Failure> {
+        w.send("mirror", action);
+        Ok(())
+    }
+
+    fn reply(&self, _w: &mut World<'_, ()>, sent: &Sent, reply: Value) -> Result<(), Failure> {
+        let rep: MirrorReply = serde_json::from_value(reply)
+            .map_err(|e| Failure::assert("decode-mirror", e.to_string()))?;
+        let action: MirrorAction = serde_json::from_value(sent.action.clone())
+            .map_err(|e| Failure::assert("decode-action", e.to_string()))?;
+
+        match action {
+            MirrorAction::GetOversizedHeaders => {
+                // RFC 9110 / RFC 6585: >32 KiB headers MUST be rejected with 431, NOT served 200 OK
+                expect_eq!("oversized-headers-431", rep.status, 431);
+            }
+            MirrorAction::GetFileRange { header } => match header.as_str() {
+                // RFC 9110 §14.1.2: unknown range unit (`items=`) MUST be ignored -> 200 OK full body
+                "items=0-5" => {
+                    expect_eq!("unknown-range-unit-ignored-200", rep.status, 200);
+                    expect_eq!(
+                        "unknown-range-unit-full-len",
+                        rep.body_len,
+                        DATA_BIN_BYTES.len()
+                    );
+                }
+                // Multi-range without multipart/byteranges support MUST return 200 OK full body,
+                // NOT silently truncate to a single 206 sub-range.
+                "bytes=0-3, 10-13" => {
+                    expect_eq!("multi-range-fallback-200", rep.status, 200);
+                    expect_eq!("multi-range-full-len", rep.body_len, DATA_BIN_BYTES.len());
+                }
+                "bytes=4-9" => {
+                    expect_eq!("concurrent-range-206", rep.status, 206);
+                    expect_eq!("concurrent-range-body", rep.body_utf8.as_str(), "456789");
+                }
+                _ => {}
+            },
+            MirrorAction::GetApiWithQuery => {
+                expect_eq!("api-query-200", rep.status, 200);
+            }
+            MirrorAction::HeadApiModel => {
+                expect_eq!("concurrent-head-200", rep.status, 200);
+                expect_eq!("concurrent-head-empty", rep.body_len, 0);
+            }
+            MirrorAction::GetFileFull => {
+                expect_eq!("concurrent-full-200", rep.status, 200);
+                expect_eq!("concurrent-full-len", rep.body_len, DATA_BIN_BYTES.len());
+            }
+            _ => {}
         }
         Ok(())
     }
