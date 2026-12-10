@@ -9,7 +9,7 @@
 
 import { runApp } from "tui";
 import { agentServer } from "tui/agent";
-import { createUncentralTui, type DaemonTransport } from "./app.js";
+import { createUncentralTui, type DaemonTransport, UNCENTRAL_THEME } from "./app.ts";
 import {
   type DaemonRequest,
   type DaemonResponse,
@@ -17,7 +17,7 @@ import {
   readTailLogLines,
   resolveDaemonPaths,
   sendDaemonRequest,
-} from "./ipc.js";
+} from "./ipc.ts";
 
 function createDemoTransport(): { transport: DaemonTransport; initialSnapshot: DaemonSnapshot } {
   let state: DaemonSnapshot = {
@@ -234,6 +234,8 @@ async function main() {
   const app = runApp({
     view: controller.view,
     keys: controller.keys,
+    theme: UNCENTRAL_THEME,
+    fps: 15,
     mouse: true,
     // Gate Panic confirmation dialogs so external AI agents cannot trigger Panic stop autonomously.
     agent: agentServer({
@@ -243,8 +245,30 @@ async function main() {
   });
   appRef = app;
 
+  let demoTick = 0;
   const pollTimer = setInterval(() => {
-    if (!isDemo) {
+    if (isDemo) {
+      demoTick += 1;
+      void transport.send({ cmd: "get_snapshot" }).then((resp) => {
+        if (resp.status === "snapshot") {
+          const base = resp.snapshot;
+          const active = base.sharingEnabled && !base.panicActive;
+          const bps = active
+            ? Math.round(
+                16_500_000 +
+                  4_800_000 * Math.sin(demoTick * 0.55) +
+                  2_200_000 * Math.cos(demoTick * 1.15),
+              )
+            : 0;
+          controller.setSnapshot({
+            ...base,
+            uptimeSecs: base.uptimeSecs + demoTick,
+            currentUploadBps: bps,
+            sharedBytesMonth: base.sharedBytesMonth + Math.round(bps * 0.75),
+          });
+        }
+      });
+    } else {
       void transport
         .send({ cmd: "get_snapshot" })
         .then((resp) => {
@@ -260,7 +284,7 @@ async function main() {
         });
       controller.setLogs(readTailLogLines(paths.logPath, 200));
     }
-  }, 1500);
+  }, isDemo ? 650 : 1500);
 
   try {
     await app.done();

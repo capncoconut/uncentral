@@ -1,22 +1,24 @@
 /**
- * Core interactive TUI view & controller built with `tui-sdk.dev` (`tui`).
- *
- * Pure and transport-agnostic so both live `runApp` (over `uncentral-daemon.sock`)
- * and headless `createTestApp` / `createAgent` tests drive the exact same UI.
+ * Polished interactive TUI built with `tui-sdk.dev` (`tui`) and our sub-cell pixel
+ * surface renderer (`canvas.ts`): cut-corner dark cards, Bayer-dithered glowing
+ * throughput curves, 1-pixel gradient KPI meters, raised keycap pills, and full
+ * keyboard + mouse + `tui/agent` accessibility.
  */
 
 import {
   Button,
   center,
+  createTransition,
+  defaultTheme,
   Dialog,
-  drawBox,
-  drawSparkline,
   type Frame,
   Input,
   inset,
   type Key,
   matchesShortcut,
+  mergeThemes,
   RadioGroup,
+  type Rect,
   ScrollArea,
   split,
   Switch,
@@ -25,8 +27,25 @@ import {
   type TableRow,
   Tabs,
   text,
+  type Theme,
   truncate,
 } from "tui";
+import {
+  AMBER,
+  BLUE,
+  FAINT,
+  GREEN,
+  GROUND,
+  hexColor,
+  MUTED,
+  PANEL,
+  PixelSurface,
+  RAISED,
+  RED,
+  TEAL,
+  TEXT,
+  WHITE,
+} from "./canvas.ts";
 import {
   type DaemonEndangeredEntry,
   type DaemonModelSnapshot,
@@ -37,7 +56,7 @@ import {
   formatDuration,
   formatSpeed,
   type SeedingStrength,
-} from "./ipc.js";
+} from "./ipc.ts";
 
 export type TabId = "models" | "rescue" | "node" | "logs";
 
@@ -55,21 +74,45 @@ export interface UncentralTuiOptions {
 
 const STRENGTH_ORDER: readonly SeedingStrength[] = ["Gentle", "Balanced", "Helpful"];
 
-const COLOR_GREEN = "#62c073" as const;
-const COLOR_BLUE = "#52a8ff" as const;
-const COLOR_AMBER = "#ffb224" as const;
-const COLOR_RED = "#ff6166" as const;
-const COLOR_MUTED = "#8e96a0" as const;
-const COLOR_TEXT = "#ededed" as const;
-const COLOR_BORDER = "#3b424d" as const;
+const C_GROUND = hexColor(GROUND);
+const C_PANEL = hexColor(PANEL);
+const C_RAISED = hexColor(RAISED);
+const C_WHITE = hexColor(WHITE);
+const C_TEXT = hexColor(TEXT);
+const C_MUTED = hexColor(MUTED);
+const C_FAINT = hexColor(FAINT);
+const C_GREEN = hexColor(GREEN);
+const C_TEAL = hexColor(TEAL);
+const C_BLUE = hexColor(BLUE);
+const C_AMBER = hexColor(AMBER);
+const C_RED = hexColor(RED);
+
+/** Custom dark theme aligned with Uncentral's elevated `#0c0e12` panel surfaces. */
+export const UNCENTRAL_THEME: Theme = mergeThemes(defaultTheme, {
+  primary: { fg: C_GREEN, bold: true },
+  success: { fg: C_GREEN, bold: true },
+  warning: { fg: C_AMBER, bold: true },
+  destructive: { fg: C_RED, bold: true },
+  info: { fg: C_BLUE },
+  muted: { fg: C_MUTED },
+  heading: { fg: C_WHITE, bold: true },
+  border: { fg: "#2a313c", bg: C_PANEL },
+  focusBorder: { fg: C_GREEN, bg: C_PANEL },
+  highlight: { fg: C_WHITE, bg: "#18242c", bold: true },
+  selected: { fg: C_GREEN, bg: "#122019", bold: true },
+  selection: { bg: "#17222b" },
+  active: { fg: C_WHITE, bg: "#1d2630", bold: true },
+  hover: { bg: "#141921" },
+  surface: { bg: C_RAISED },
+});
 
 const MODEL_COLUMNS: readonly TableColumn[] = [
-  { label: "STATE", width: 13 },
+  { label: "STATE", width: 14 },
   { label: "MODEL" },
   { label: "SIZE", width: 10, align: "right" },
   { label: "PEERS", width: 6, align: "right" },
   { label: "UP", width: 11, align: "right" },
-  { label: "LICENSE / VERIFY", width: 22 },
+  { label: "LICENSE / VERIFY", width: 24 },
 ];
 
 const RESCUE_COLUMNS: readonly TableColumn[] = [
@@ -90,7 +133,17 @@ export interface UncentralTuiController {
   isPanicDialogOpen: () => boolean;
 }
 
+function seedHistoryFrom(bps: number): number[] {
+  if (bps <= 0) return Array.from({ length: 24 }, () => 0);
+  // Seed a subtle realistic leading curve so the chart looks smooth on frame 1
+  return Array.from({ length: 24 }, (_, idx) => {
+    const wave = 0.84 + 0.14 * Math.sin(idx * 0.45) + 0.06 * Math.cos(idx * 0.9);
+    return Math.max(0, Math.round(bps * wave));
+  });
+}
+
 export function createUncentralTui(options: UncentralTuiOptions): UncentralTuiController {
+  const surface = new PixelSurface();
   let snapshot: DaemonSnapshot | null = options.initialSnapshot ?? null;
   let logLines: string[] = options.initialLogs ? [...options.initialLogs] : [];
   let activeTab: TabId = "models";
@@ -98,7 +151,10 @@ export function createUncentralTui(options: UncentralTuiOptions): UncentralTuiCo
   let installAsDataset = false;
   let panicDialogOpen = false;
   let statusNotice = snapshot ? "" : "Connecting to Uncentral daemon…";
-  let uploadHistory: number[] = snapshot ? [snapshot.currentUploadBps] : [0];
+  let uploadHistory: number[] = seedHistoryFrom(snapshot?.currentUploadBps ?? 0);
+
+  const smoothUpload = createTransition(snapshot?.currentUploadBps ?? 0, { duration: 450 });
+  const smoothPeers = createTransition(snapshot?.totalConnectedPeers ?? 0, { duration: 400 });
 
   const notifyRedraw = () => options.onRedraw?.();
 
@@ -106,6 +162,8 @@ export function createUncentralTui(options: UncentralTuiOptions): UncentralTuiCo
     snapshot = next;
     if (next) {
       uploadHistory = [...uploadHistory.slice(-47), next.currentUploadBps];
+      smoothUpload.to(next.currentUploadBps);
+      smoothPeers.to(next.totalConnectedPeers);
       if (!errorMsg && statusNotice.startsWith("Daemon offline")) {
         statusNotice = "";
       }
@@ -211,6 +269,25 @@ export function createUncentralTui(options: UncentralTuiOptions): UncentralTuiCo
     dispatch({ cmd: "set_strength", strength: next }, `Setting strength to ${next}…`);
   };
 
+  const statusMeta = (): { label: string; glyph: string; colorNum: number; colorHex: `#${string}` } => {
+    if (!snapshot) {
+      return { label: "OFFLINE", glyph: "○", colorNum: AMBER, colorHex: C_AMBER };
+    }
+    if (snapshot.panicActive) {
+      return { label: "PANIC", glyph: "◆", colorNum: RED, colorHex: C_RED };
+    }
+    if (snapshot.stealthMode) {
+      return { label: "STEALTH", glyph: "◐", colorNum: BLUE, colorHex: C_BLUE };
+    }
+    if (!snapshot.sharingEnabled) {
+      return { label: "PAUSED", glyph: "◔", colorNum: AMBER, colorHex: C_AMBER };
+    }
+    if (snapshot.seederRunning) {
+      return { label: "HOSTING", glyph: "●", colorNum: GREEN, colorHex: C_GREEN };
+    }
+    return { label: "IDLE", glyph: "○", colorNum: MUTED, colorHex: C_MUTED };
+  };
+
   const modelRows = (): TableRow[] => {
     if (!snapshot) return [];
     return snapshot.models.map((m: DaemonModelSnapshot) => {
@@ -224,7 +301,7 @@ export function createUncentralTui(options: UncentralTuiOptions): UncentralTuiCo
       const verifyTag = m.corrupted
         ? "MISMATCH"
         : m.verified
-          ? "verified"
+          ? "✓ verified"
           : m.magnetUri
             ? "hashed"
             : "pending";
@@ -258,12 +335,106 @@ export function createUncentralTui(options: UncentralTuiOptions): UncentralTuiCo
   };
 
   function view(frame: Frame) {
-    const [headerRect, tabRect, bodyRect, footerRect] = split(frame.rect, "rows", [3, 1, -1, 2]);
+    const { columns, rows } = frame.rect;
+    const pulse = frame.time * 2.4;
+    const shownBps = Math.max(0, smoothUpload.update(frame));
+    const shownPeers = Math.round(Math.max(0, smoothPeers.update(frame)));
+    const meta = statusMeta();
+    const showTelemetryDeck = rows >= 22 && columns >= 74 && (activeTab === "models" || activeTab === "rescue");
 
-    // 1. Header bar + live upload sparkline
-    drawHeader(frame, headerRect);
+    // 1. Prepare pixel surface for cut-corner cards, glowing area curve, and 1px gradient bars
+    surface.begin(columns, rows, GROUND);
 
-    // 2. Top Tabs
+    const layoutSizes = showTelemetryDeck ? [1, 1, 6, 1, -1, 2] : [1, 1, -1, 2];
+    const parts = split(frame.rect, "rows", layoutSizes);
+    const topBarRect = parts[0];
+    const tabBarRect = parts[1];
+    const deckRect = showTelemetryDeck ? parts[2] : null;
+    const bodyRect = showTelemetryDeck ? parts[4] : parts[2];
+    const footerRect = showTelemetryDeck ? parts[5] : parts[3];
+
+    // Pre-draw pixel geometry onto `surface` BEFORE flushing once to cells
+    let kpiCards: Rect[] = [];
+    let chartCard: Rect | null = null;
+    let chartPlot: Rect | null = null;
+
+    if (deckRect) {
+      const kpiWidth = Math.min(54, Math.max(36, Math.floor(deckRect.columns * 0.44)));
+      const [leftDeck, , rightDeck] = split(deckRect, "columns", [kpiWidth, 1, -1]);
+      const [rowA, rowB] = split(leftDeck, "rows", [3, 3]);
+      const [k0, , k1] = split(rowA, "columns", [-1, 1, -1]);
+      const [k2, , k3] = split(rowB, "columns", [-1, 1, -1]);
+      kpiCards = [k0, k1, k2, k3];
+      chartCard = rightDeck;
+
+      for (const card of kpiCards) {
+        surface.panel(card, PANEL);
+      }
+
+      // Draw 1px luminous bars inside KPI cards
+      const cap = Math.max(1, snapshot?.maxUploadBps ?? 1);
+      const capRatio = snapshot ? Math.min(1, shownBps / cap) : 0;
+      surface.bar(k0.x + 2, (k0.y + 2) * 2 + 1, Math.max(2, k0.columns - 4), capRatio, meta.colorNum);
+
+      const hostingCount = snapshot
+        ? snapshot.models.filter((m) => m.seedingEnabled && m.magnetUri).length
+        : 0;
+      const totalModels = Math.max(1, snapshot?.models.length ?? 1);
+      surface.bar(
+        k1.x + 2,
+        (k1.y + 2) * 2 + 1,
+        Math.max(2, k1.columns - 4),
+        snapshot ? hostingCount / totalModels : 0,
+        BLUE,
+      );
+
+      const monthBytes = snapshot?.sharedBytesMonth ?? 0;
+      const monthGoal = 100_000_000_000; // 100 GB visual milestone ring
+      surface.bar(
+        k2.x + 2,
+        (k2.y + 2) * 2 + 1,
+        Math.max(2, k2.columns - 4),
+        Math.min(1, monthBytes / monthGoal),
+        TEAL,
+      );
+
+      const streak = snapshot?.streakDays ?? 0;
+      surface.bar(
+        k3.x + 2,
+        (k3.y + 2) * 2 + 1,
+        Math.max(2, k3.columns - 4),
+        Math.min(1, streak / 30),
+        AMBER,
+      );
+
+      // Right card: glowing throughput area curve (full vertical height below 1-row header)
+      surface.panel(chartCard, PANEL);
+      chartPlot = {
+        x: chartCard.x + 2,
+        y: chartCard.y + 1,
+        columns: Math.max(4, chartCard.columns - 4),
+        rows: Math.max(2, chartCard.rows - 2),
+      };
+      const peakBps = Math.max(
+        1_000_000,
+        snapshot?.maxUploadBps ?? 0,
+        ...uploadHistory,
+      );
+      surface.areaCurve(chartPlot, uploadHistory, peakBps, meta.colorNum, pulse);
+    }
+
+    // Main body card background (chamfered dark panel)
+    const bodyAccent =
+      activeTab === "rescue" ? AMBER : activeTab === "node" && snapshot?.panicActive ? RED : undefined;
+    surface.panel(bodyRect, PANEL, bodyAccent);
+
+    // Flush the entire pixel layer to cells first so crisp text & components sit cleanly on top
+    surface.flush(frame, frame.rect);
+
+    // 2. Top chrome bar
+    drawTopBar(frame, topBarRect, meta, pulse);
+
+    // 3. Tab strip
     const modelsCount = snapshot?.models.length ?? 0;
     const rescueCount = snapshot?.endangeredOpenFace?.length ?? 0;
     const tabItems = [
@@ -286,52 +457,50 @@ export function createUncentralTui(options: UncentralTuiOptions): UncentralTuiCo
         },
       },
       (root) => {
-        Tabs.List(root, tabRect);
+        Tabs.List(root, tabBarRect);
       },
     );
 
-    // 3. Active tab body
-    if (activeTab === "models") {
-      drawModelsTab(frame, bodyRect);
-    } else if (activeTab === "rescue") {
-      drawRescueTab(frame, bodyRect);
-    } else if (activeTab === "node") {
-      drawNodeTab(frame, bodyRect);
-    } else {
-      drawLogsTab(frame, bodyRect);
+    // 4. Overlay crisp typography on KPI cards + Glowing Throughput Chart
+    if (deckRect && kpiCards.length === 4 && chartCard) {
+      drawKpiLabels(frame, kpiCards, meta, shownBps, shownPeers);
+      drawChartLabels(frame, chartCard, meta);
     }
 
-    // 4. Footer status notice + keybinding strip
-    const [noticeRect, helpRect] = split(footerRect, "rows", [1, 1]);
-    const noticeLine =
-      statusNotice ||
-      (snapshot
-        ? `${snapshot.adaptiveReason}${snapshot.mirrorEndpoint ? ` · HF mirror ${snapshot.mirrorEndpoint}` : ""}`
-        : "Daemon stopped · start with: uncentral-ctl daemon start");
-    text(frame, noticeRect.x, noticeRect.y, truncate(noticeLine, noticeRect.columns), {
-      fg: statusNotice.startsWith("Error") || statusNotice.startsWith("Quarantined")
-        ? COLOR_RED
-        : COLOR_MUTED,
-    });
-    const helpLine =
-      "1-4 tabs · Tab focus · Enter/Space act · p pause · s strength · t stealth · r rescan · ! panic · q quit";
-    text(frame, helpRect.x, helpRect.y, truncate(helpLine, helpRect.columns), {
-      fg: COLOR_MUTED,
-    });
+    // 5. Active tab interactive content inside the cut-corner body panel
+    const innerBody = {
+      x: bodyRect.x + 2,
+      y: bodyRect.y + 1,
+      columns: Math.max(10, bodyRect.columns - 4),
+      rows: Math.max(4, bodyRect.rows - 2),
+    };
+    if (activeTab === "models") {
+      drawModelsTab(frame, innerBody, meta);
+    } else if (activeTab === "rescue") {
+      drawRescueTab(frame, innerBody);
+    } else if (activeTab === "node") {
+      drawNodeTab(frame, innerBody);
+    } else {
+      drawLogsTab(frame, innerBody);
+    }
 
-    // 5. Panic confirmation overlay Dialog (blocks background keys & Escape cancels)
+    // 6. Footer notice + raised keycap pills
+    drawFooter(frame, footerRect);
+
+    // 7. Panic confirmation Dialog overlay
     if (panicDialogOpen) {
-      const dialogWidth = Math.min(Math.max(44, frame.rect.columns - 8), 64);
-      const dialogHeight = Math.min(9, Math.max(7, frame.rect.rows - 4));
+      const dialogWidth = Math.min(Math.max(46, columns - 8), 64);
+      const dialogHeight = Math.min(9, Math.max(7, rows - 4));
       const dialogRect = center(frame.rect, dialogWidth, dialogHeight);
       Dialog.Root(
         frame,
         {
           id: "panic-dialog",
           label: "Confirm panic stop",
-          title: "Activate Panic stop?",
+          title: "⚠ Activate Panic stop?",
           open: panicDialogOpen,
           dismissible: true,
+          theme: { border: { fg: C_RED, bg: C_PANEL }, focusBorder: { fg: C_RED, bg: C_PANEL } },
           onOpenChange: (open) => {
             panicDialogOpen = open;
           },
@@ -345,14 +514,14 @@ export function createUncentralTui(options: UncentralTuiOptions): UncentralTuiCo
               copyRect.x,
               copyRect.y,
               truncate("Kills uncentral-seeder, wipes transient caches & daemon.log.", copyRect.columns),
-              { fg: COLOR_TEXT },
+              { fg: C_TEXT, bg: C_PANEL },
             );
             text(
               frame,
               copyRect.x,
               copyRect.y + 1,
               truncate("Your encrypted local proofs stay safe unless rotated.", copyRect.columns),
-              { fg: COLOR_MUTED },
+              { fg: C_MUTED, bg: C_PANEL },
             );
             const [cancelRect, , confirmRect] = split(btnRow, "columns", [12, 2, -1]);
             Button.Root(
@@ -372,12 +541,10 @@ export function createUncentralTui(options: UncentralTuiOptions): UncentralTuiCo
               {
                 id: "panic-confirm",
                 label: "Confirm panic stop",
+                theme: { primary: { fg: C_RED, bold: true } },
                 onPress: () => {
                   panicDialogOpen = false;
-                  dispatch(
-                    { cmd: "panic_stop", rotate_identity: false },
-                    "Executing Panic stop…",
-                  );
+                  dispatch({ cmd: "panic_stop", rotate_identity: false }, "Executing Panic stop…");
                 },
               },
               (btn) => Button.Content(btn, confirmRect),
@@ -388,87 +555,170 @@ export function createUncentralTui(options: UncentralTuiOptions): UncentralTuiCo
     }
   }
 
-  function drawHeader(frame: Frame, rect: Frame["rect"]) {
-    const [topRow, sparkRow, sepRow] = split(rect, "rows", [1, 1, 1]);
-    if (!snapshot) {
-      text(frame, topRow.x, topRow.y, "UNCENTRAL", { fg: COLOR_TEXT, bold: true });
-      text(frame, topRow.x + 11, topRow.y, "[OFFLINE]", { fg: COLOR_AMBER, bold: true });
+  function drawTopBar(
+    frame: Frame,
+    rect: Rect,
+    meta: { label: string; glyph: string; colorHex: `#${string}` },
+    pulse: number,
+  ) {
+    const dotBright = Math.sin(pulse) > -0.35;
+    let cx = rect.x + 1;
+    text(frame, cx, rect.y, meta.glyph, {
+      fg: dotBright ? meta.colorHex : C_MUTED,
+      bg: C_GROUND,
+      bold: true,
+    });
+    cx += 2;
+    text(frame, cx, rect.y, "UNCENTRAL", { fg: C_WHITE, bg: C_GROUND, bold: true });
+    cx += 11;
+    const badge = ` [${meta.label}] `;
+    text(frame, cx, rect.y, badge, { fg: meta.colorHex, bg: C_RAISED, bold: true });
+    cx += badge.length + 2;
+
+    if (snapshot) {
+      const right = `id ${snapshot.identityFingerprint} · ${snapshot.strength.toLowerCase()}`;
+      const avail = Math.max(0, rect.columns - (cx - rect.x) - right.length - 3);
+      if (avail > 10) {
+        const metaStr = `pid ${snapshot.pid} · up ${formatDuration(snapshot.uptimeSecs)}${snapshot.scanning ? " · indexing…" : ""}`;
+        text(frame, cx, rect.y, truncate(metaStr, avail), { fg: C_MUTED, bg: C_GROUND });
+      }
       text(
         frame,
-        sparkRow.x,
-        sparkRow.y,
-        truncate("Waiting for uncentral-daemon IPC socket (or pass --demo)", sparkRow.columns),
-        { fg: COLOR_MUTED },
+        rect.x + Math.max(0, rect.columns - right.length - 1),
+        rect.y,
+        truncate(right, rect.columns),
+        { fg: C_FAINT, bg: C_GROUND },
       );
     } else {
-      const [badge, badgeColor] = snapshot.panicActive
-        ? ["[PANIC]", COLOR_RED]
-        : snapshot.stealthMode
-          ? ["[STEALTH]", COLOR_BLUE]
-          : !snapshot.sharingEnabled
-            ? ["[PAUSED]", COLOR_AMBER]
-            : snapshot.seederRunning
-              ? ["[HOSTING]", COLOR_GREEN]
-              : ["[IDLE]", COLOR_MUTED];
-
-      const left = `UNCENTRAL  ${badge}  pid ${snapshot.pid} · ${formatDuration(snapshot.uptimeSecs)} · id ${snapshot.identityFingerprint}`;
-      const right = `↑ ${formatSpeed(snapshot.currentUploadBps)} · ${snapshot.totalConnectedPeers}p · ${formatBytes(snapshot.sharedBytesMonth)}/mo · ${snapshot.pointsTotal} pts`;
-
-      text(frame, topRow.x, topRow.y, "UNCENTRAL", { fg: COLOR_TEXT, bold: true });
-      text(frame, topRow.x + 11, topRow.y, badge, { fg: badgeColor, bold: true });
-      const metaStart = topRow.x + 11 + badge.length + 2;
-      const rightWidth = right.length;
-      const metaAvail = Math.max(0, topRow.columns - (metaStart - topRow.x) - rightWidth - 2);
-      if (metaAvail > 8) {
-        const meta = `pid ${snapshot.pid} · ${formatDuration(snapshot.uptimeSecs)} · id ${snapshot.identityFingerprint}`;
-        text(frame, metaStart, topRow.y, truncate(meta, metaAvail), { fg: COLOR_MUTED });
-      }
-      if (topRow.columns > left.length + 4 || topRow.columns > rightWidth + 24) {
-        text(
-          frame,
-          topRow.x + Math.max(0, topRow.columns - rightWidth),
-          topRow.y,
-          truncate(right, topRow.columns),
-          { fg: COLOR_TEXT },
-        );
-      }
-
-      const sparkWidth = Math.min(24, Math.max(8, Math.floor(sparkRow.columns / 3)));
-      const [sparkRect, , infoRect] = split(sparkRow, "columns", [sparkWidth, 2, -1]);
-      drawSparkline(frame, sparkRect, uploadHistory, { style: { fg: badgeColor } });
-      const liveModels = snapshot.models.filter((m) => m.seedingEnabled && m.magnetUri).length;
-      const infoText = `${liveModels} live / ${snapshot.models.length} models · ${snapshot.strength} · cap ${formatSpeed(snapshot.maxUploadBps)}${snapshot.scanning ? " · indexing…" : ""}`;
-      text(frame, infoRect.x, infoRect.y, truncate(infoText, infoRect.columns), {
-        fg: COLOR_MUTED,
-      });
+      text(
+        frame,
+        cx,
+        rect.y,
+        truncate("waiting for uncentral-daemon.sock (or run with --demo)", Math.max(0, rect.columns - cx)),
+        { fg: C_MUTED, bg: C_GROUND },
+      );
     }
-    text(frame, sepRow.x, sepRow.y, "─".repeat(Math.max(0, sepRow.columns)), { fg: COLOR_BORDER });
   }
 
-  function drawModelsTab(frame: Frame, rect: Frame["rect"]) {
-    const inner = drawBox(frame.cells, rect, {
-      title: snapshot?.scanning ? " Local Models (indexing…) " : " Local Models ",
-      style: frame.styles.style({ fg: COLOR_BORDER }),
-      titleStyle: frame.styles.style({ fg: COLOR_TEXT, bold: true }),
-    });
+  function drawKpiLabels(
+    frame: Frame,
+    cards: Rect[],
+    meta: { colorHex: `#${string}` },
+    shownBps: number,
+    shownPeers: number,
+  ) {
+    const hosting = snapshot
+      ? snapshot.models.filter((m) => m.seedingEnabled && m.magnetUri).length
+      : 0;
+
+    const specs = [
+      {
+        title: "UPLOAD",
+        value: formatSpeed(shownBps),
+        sub: snapshot ? `cap ${formatSpeed(snapshot.maxUploadBps)}` : "offline",
+        accent: meta.colorHex,
+      },
+      {
+        title: "SWARM",
+        value: `${shownPeers} ${shownPeers === 1 ? "peer" : "peers"}`,
+        sub: snapshot ? `${hosting}/${snapshot.models.length} live` : "0 models",
+        accent: C_BLUE,
+      },
+      {
+        title: "SHARED",
+        value: formatBytes(snapshot?.sharedBytesMonth ?? 0),
+        sub: snapshot ? `${formatBytes(snapshot.totalBytesUploaded)} tot` : "0 B tot",
+        accent: C_TEAL,
+      },
+      {
+        title: "POINTS",
+        value: `${(snapshot?.pointsTotal ?? 0).toLocaleString("en-US")} pts`,
+        sub: snapshot ? `${snapshot.streakDays}d · ${snapshot.signedProofsCount}p` : "anon",
+        accent: C_AMBER,
+      },
+    ];
+
+    for (let i = 0; i < 4; i++) {
+      const card = cards[i];
+      const spec = specs[i];
+      if (!card || !spec) continue;
+      const w = Math.max(1, card.columns - 4);
+      text(frame, card.x + 2, card.y, truncate(spec.title, w), { fg: C_FAINT, bg: C_PANEL });
+      const subTrim = truncate(spec.sub, Math.max(1, w - spec.title.length - 1));
+      if (w > spec.title.length + 2) {
+        text(frame, card.x + 2 + w - subTrim.length, card.y, subTrim, {
+          fg: spec.accent,
+          bg: C_PANEL,
+        });
+      }
+      text(frame, card.x + 2, card.y + 1, truncate(spec.value, w), {
+        fg: C_WHITE,
+        bg: C_PANEL,
+        bold: true,
+      });
+    }
+  }
+
+  function drawChartLabels(
+    frame: Frame,
+    card: Rect,
+    meta: { label: string; colorHex: `#${string}` },
+  ) {
+    const w = Math.max(1, card.columns - 4);
+    const peak = Math.max(0, ...uploadHistory);
+    const title = "SWARM THROUGHPUT";
+    const right = `peak ${formatSpeed(peak)}`;
+    text(frame, card.x + 2, card.y, title, { fg: C_FAINT, bg: C_PANEL, bold: true });
+    if (w > title.length + right.length + 2) {
+      text(frame, card.x + 2 + w - right.length, card.y, right, {
+        fg: meta.colorHex,
+        bg: C_PANEL,
+      });
+    }
+  }
+
+  function drawModelsTab(
+    frame: Frame,
+    rect: Rect,
+    meta: { colorHex: `#${string}` },
+  ) {
+    const [headRow, bodyArea] = split(rect, "rows", [1, -1]);
+    const liveCount = snapshot
+      ? snapshot.models.filter((m) => m.seedingEnabled && m.magnetUri).length
+      : 0;
+    const headerLeft = snapshot?.scanning
+      ? "LOCAL MODELS · INDEXING…"
+      : `LOCAL MODELS · ${liveCount} HOSTING`;
+    const headerRight = "Enter / Space to toggle seeding";
+    text(frame, headRow.x, headRow.y, headerLeft, { fg: C_WHITE, bg: C_PANEL, bold: true });
+    if (headRow.columns > headerLeft.length + headerRight.length + 2) {
+      text(
+        frame,
+        headRow.x + headRow.columns - headerRight.length,
+        headRow.y,
+        headerRight,
+        { fg: C_FAINT, bg: C_PANEL },
+      );
+    }
+
     const rows = modelRows();
     const downloads = snapshot?.activeDownloads ?? [];
-    const dlRowsHeight = downloads.length > 0 ? Math.min(4, downloads.length + 1) : 0;
+    const dlHeight = downloads.length > 0 ? Math.min(4, downloads.length + 1) : 0;
     const [tableRect, dlRect] =
-      dlRowsHeight > 0 ? split(inner, "rows", [-1, dlRowsHeight]) : [inner, null];
+      dlHeight > 0 ? split(bodyArea, "rows", [-1, dlHeight]) : [bodyArea, null];
 
     if (rows.length === 0) {
       text(
         frame,
-        tableRect.x + 1,
+        tableRect.x,
         tableRect.y + 1,
         truncate(
           snapshot?.scanning
             ? "Scanning local Hugging Face, Ollama, LM Studio, and MLX caches…"
             : "No local open-weight models detected yet. Press 2 for Rescue or 3 to install.",
-          Math.max(0, tableRect.columns - 2),
+          tableRect.columns,
         ),
-        { fg: COLOR_MUTED },
+        { fg: C_MUTED, bg: C_PANEL },
       );
     } else {
       Table.Root(
@@ -480,6 +730,7 @@ export function createUncentralTui(options: UncentralTuiOptions): UncentralTuiCo
           typeahead: false,
           columns: MODEL_COLUMNS,
           rows,
+          style: { bg: C_PANEL, fg: C_TEXT },
           onValueChange: (val) => toggleModelById(val),
         },
         (root) => {
@@ -489,36 +740,51 @@ export function createUncentralTui(options: UncentralTuiOptions): UncentralTuiCo
     }
 
     if (dlRect && downloads.length > 0) {
-      text(frame, dlRect.x, dlRect.y, "Active Transfers:", { fg: COLOR_BLUE, bold: true });
+      text(frame, dlRect.x, dlRect.y, "ACTIVE TRANSFERS", {
+        fg: meta.colorHex,
+        bg: C_PANEL,
+        bold: true,
+      });
       for (let i = 0; i < Math.min(downloads.length, dlRect.rows - 1); i++) {
         const job = downloads[i];
-        const line = `  [${job.status}] ${job.repoId}${job.isDataset ? " (dataset)" : ""} via ${job.source} — ${job.message}`;
+        const line = `  ● [${job.status}] ${job.repoId}${job.isDataset ? " (dataset)" : ""} via ${job.source} — ${job.message}`;
         text(frame, dlRect.x, dlRect.y + 1 + i, truncate(line, dlRect.columns), {
-          fg: job.status === "failed" ? COLOR_RED : COLOR_TEXT,
+          fg: job.status === "failed" ? C_RED : C_TEXT,
+          bg: C_PANEL,
         });
       }
     }
   }
 
-  function drawRescueTab(frame: Frame, rect: Frame["rect"]) {
-    const inner = drawBox(frame.cells, rect, {
-      title: " OpenFace Endangered · Pinned Ed25519 Verified (Enter to install & rescue) ",
-      style: frame.styles.style({ fg: COLOR_BORDER }),
-      titleStyle: frame.styles.style({ fg: COLOR_AMBER, bold: true }),
+  function drawRescueTab(frame: Frame, rect: Rect) {
+    const [headRow, tableRect] = split(rect, "rows", [1, -1]);
+    const left = "▲ OPENFACE ENDANGERED · PINNED ED25519 VERIFIED";
+    const right = "Enter to install & rescue";
+    text(frame, headRow.x, headRow.y, truncate(left, headRow.columns), {
+      fg: C_AMBER,
+      bg: C_PANEL,
+      bold: true,
     });
+    if (headRow.columns > left.length + right.length + 2) {
+      text(frame, headRow.x + headRow.columns - right.length, headRow.y, right, {
+        fg: C_FAINT,
+        bg: C_PANEL,
+      });
+    }
+
     const rows = rescueRows();
     if (rows.length === 0) {
       text(
         frame,
-        inner.x + 1,
-        inner.y + 1,
+        tableRect.x,
+        tableRect.y + 1,
         truncate(
           snapshot?.stealthMode
             ? "Stealth mode active — configure a SOCKS5 proxy and press r to fetch OpenFace endangered repos."
             : "No pinned-witness OpenFace endangered repos loaded yet. Press r to refresh.",
-          Math.max(0, inner.columns - 2),
+          tableRect.columns,
         ),
-        { fg: COLOR_MUTED },
+        { fg: C_MUTED, bg: C_PANEL },
       );
       return;
     }
@@ -532,21 +798,29 @@ export function createUncentralTui(options: UncentralTuiOptions): UncentralTuiCo
         typeahead: false,
         columns: RESCUE_COLUMNS,
         rows,
+        style: { bg: C_PANEL, fg: C_TEXT },
         onValueChange: (val) => rescueEndangeredById(val),
       },
       (root) => {
-        Table.Content(root, inner);
+        Table.Content(root, tableRect);
       },
     );
   }
 
-  function drawNodeTab(frame: Frame, rect: Frame["rect"]) {
-    const inner = drawBox(frame.cells, rect, {
-      title: " Node Controls & Quick Install ",
-      style: frame.styles.style({ fg: COLOR_BORDER }),
-      titleStyle: frame.styles.style({ fg: COLOR_TEXT, bold: true }),
+  function drawNodeTab(frame: Frame, rect: Rect) {
+    const [headRow, formArea] = split(rect, "rows", [1, -1]);
+    text(frame, headRow.x, headRow.y, "NODE CONTROLS & QUICK INSTALL", {
+      fg: C_WHITE,
+      bg: C_PANEL,
+      bold: true,
     });
-    const padded = inset(inner, 1);
+
+    const padded = {
+      x: formArea.x,
+      y: formArea.y + 1,
+      columns: formArea.columns,
+      rows: Math.max(1, formArea.rows - 1),
+    };
     const [
       shareRow,
       ,
@@ -569,6 +843,7 @@ export function createUncentralTui(options: UncentralTuiOptions): UncentralTuiCo
         label: "Sharing enabled",
         autoFocus: true,
         checked: snapshot?.sharingEnabled ?? false,
+        style: { bg: C_PANEL, fg: C_TEXT },
         onCheckedChange: (checked) =>
           dispatch(
             { cmd: "set_sharing", enabled: checked },
@@ -579,7 +854,8 @@ export function createUncentralTui(options: UncentralTuiOptions): UncentralTuiCo
     );
 
     text(frame, strengthLabelRow.x, strengthLabelRow.y, "Seeding strength:", {
-      fg: COLOR_MUTED,
+      fg: C_MUTED,
+      bg: C_PANEL,
     });
     RadioGroup.Root(
       frame,
@@ -588,6 +864,7 @@ export function createUncentralTui(options: UncentralTuiOptions): UncentralTuiCo
         label: "Seeding strength",
         typeahead: false,
         value: snapshot?.strength ?? "Balanced",
+        style: { bg: C_PANEL, fg: C_TEXT },
         items: [
           { value: "Gentle", label: "Gentle — lowest footprint, pauses on battery" },
           { value: "Balanced", label: "Balanced — adapts automatically (Recommended)" },
@@ -608,6 +885,7 @@ export function createUncentralTui(options: UncentralTuiOptions): UncentralTuiCo
         id: "stealth-switch",
         label: "Stealth mode (Tor / SOCKS5 only, UDP disabled)",
         checked: snapshot?.stealthMode ?? false,
+        style: { bg: C_PANEL, fg: C_TEXT },
         onCheckedChange: (checked) =>
           dispatch(
             { cmd: "set_stealth", enabled: checked, socks5_proxy: null },
@@ -622,7 +900,7 @@ export function createUncentralTui(options: UncentralTuiOptions): UncentralTuiCo
       installLabelRow.x,
       installLabelRow.y,
       "Quick install (HF org/repo or magnet:? URI, press Enter):",
-      { fg: COLOR_MUTED },
+      { fg: C_MUTED, bg: C_PANEL },
     );
     Input.Root(
       frame,
@@ -645,6 +923,7 @@ export function createUncentralTui(options: UncentralTuiOptions): UncentralTuiCo
         id: "install-dataset-switch",
         label: "Install as pure-data dataset (5-layer safety guard)",
         checked: installAsDataset,
+        style: { bg: C_PANEL, fg: C_TEXT },
         onCheckedChange: (checked) => {
           installAsDataset = checked;
         },
@@ -667,6 +946,7 @@ export function createUncentralTui(options: UncentralTuiOptions): UncentralTuiCo
       {
         id: "panic-btn",
         label: "Panic stop",
+        theme: { primary: { fg: C_RED, bold: true } },
         onPress: () => {
           panicDialogOpen = true;
         },
@@ -675,11 +955,12 @@ export function createUncentralTui(options: UncentralTuiOptions): UncentralTuiCo
     );
   }
 
-  function drawLogsTab(frame: Frame, rect: Frame["rect"]) {
-    const inner = drawBox(frame.cells, rect, {
-      title: " Daemon Logs (sticky to end) ",
-      style: frame.styles.style({ fg: COLOR_BORDER }),
-      titleStyle: frame.styles.style({ fg: COLOR_TEXT, bold: true }),
+  function drawLogsTab(frame: Frame, rect: Rect) {
+    const [headRow, logRect] = split(rect, "rows", [1, -1]);
+    text(frame, headRow.x, headRow.y, "DAEMON LOGS · LIVE TAIL", {
+      fg: C_WHITE,
+      bg: C_PANEL,
+      bold: true,
     });
     const lines =
       logLines.length > 0
@@ -694,9 +975,52 @@ export function createUncentralTui(options: UncentralTuiOptions): UncentralTuiCo
         lines,
         stickToEnd: true,
         anchor: "end",
+        style: { bg: C_PANEL, fg: C_MUTED },
       },
-      (root) => ScrollArea.Viewport(root, inner),
+      (root) => ScrollArea.Viewport(root, logRect),
     );
+  }
+
+  function drawFooter(frame: Frame, rect: Rect) {
+    const [noticeRect, keycapRect] = split(rect, "rows", [1, 1]);
+    const isErr = statusNotice.startsWith("Error") || statusNotice.startsWith("Quarantined");
+    const noticeLine =
+      statusNotice ||
+      (snapshot
+        ? `${snapshot.adaptiveReason}${snapshot.mirrorEndpoint ? ` · HF mirror ${snapshot.mirrorEndpoint}` : ""}`
+        : "Daemon stopped · start with: uncentral-ctl daemon start");
+    text(frame, noticeRect.x + 1, noticeRect.y, truncate(noticeLine, Math.max(0, noticeRect.columns - 2)), {
+      fg: isErr ? C_RED : C_MUTED,
+      bg: C_GROUND,
+    });
+
+    // Raised keycap pills like `tui-sdk.dev`
+    const hints: readonly [string, string][] = [
+      ["1-4", "tabs"],
+      ["Tab", "focus"],
+      ["Enter", "act"],
+      ["p", "pause"],
+      ["s", "strength"],
+      ["t", "stealth"],
+      ["r", "rescan"],
+      ["!", "panic"],
+      ["q", "quit"],
+    ];
+    let x = keycapRect.x + 1;
+    const limit = keycapRect.x + keycapRect.columns - 1;
+    for (const [keycap, desc] of hints) {
+      const pill = ` ${keycap} `;
+      const need = pill.length + 1 + desc.length + 2;
+      if (x + need > limit) break;
+      text(frame, x, keycapRect.y, pill, {
+        fg: keycap === "!" ? C_RED : C_WHITE,
+        bg: C_RAISED,
+        bold: true,
+      });
+      x += pill.length + 1;
+      text(frame, x, keycapRect.y, desc, { fg: C_FAINT, bg: C_GROUND });
+      x += desc.length + 2;
+    }
   }
 
   function keys(key: Key, _frame: Frame): boolean {

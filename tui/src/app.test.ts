@@ -5,7 +5,7 @@ import path from "node:path";
 import { createTestApp } from "tui";
 import { createAgent } from "tui/agent";
 import { describe, expect, test } from "vitest";
-import { createUncentralTui, type DaemonTransport } from "./app.js";
+import { createUncentralTui, type DaemonTransport } from "./app.ts";
 import {
   type DaemonRequest,
   type DaemonResponse,
@@ -14,7 +14,7 @@ import {
   readFrame,
   readTailLogLines,
   sendDaemonRequest,
-} from "./ipc.js";
+} from "./ipc.ts";
 
 function sampleSnapshot(): DaemonSnapshot {
   return {
