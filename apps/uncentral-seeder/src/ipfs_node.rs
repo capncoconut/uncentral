@@ -35,9 +35,11 @@ mod imp {
     pub struct EmbeddedIpfsNode;
 
     impl EmbeddedIpfsNode {
-        #[allow(clippy::unused_async)]
-        pub async fn start(_port: u16, _stealth: bool) -> Result<Self> {
-            Ok(Self)
+        pub fn start(
+            _port: u16,
+            _stealth: bool,
+        ) -> impl std::future::Future<Output = Result<Self>> {
+            std::future::ready(Ok(Self))
         }
 
         pub fn set_network_mode(&self, _mode: &NetworkMode) {}
