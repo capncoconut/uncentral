@@ -127,6 +127,59 @@ jobs:
             dist/*.deb
             dist/*.tar.gz
 
+  package-linux-headless:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            target: x86_64-unknown-linux-gnu
+            runner: ubuntu-latest
+          - arch: arm64
+            target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-headless-${{ matrix.arch }}
+      - name: Resolve version
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=${{ inputs.version || '0.1.0' }}" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Reproducible Headless Build (zero GUI / WebKit / D-Bus deps)
+        run: |
+          HOME_DIR="${HOME:-/home}"
+          CARGO_DIR="${CARGO_HOME:-$HOME_DIR/.cargo}"
+          export RUSTFLAGS="--remap-path-prefix=${{ github.workspace }}=/src --remap-path-prefix=${CARGO_DIR}=/cargo --remap-path-prefix=${HOME_DIR}=/home"
+          cargo build --release --locked --target ${{ matrix.target }}
+      - name: Package Headless Server Tarball
+        run: |
+          VER="${{ steps.meta.outputs.version }}"
+          ARCH="${{ matrix.arch }}"
+          BIN_DIR="target/${{ matrix.target }}/release"
+          STAGE="dist/uncentral-headless-${VER}-linux-${ARCH}"
+          mkdir -p "${STAGE}"
+          install -m 0755 "${BIN_DIR}/uncentral-ctl" "${STAGE}/uncentral-ctl"
+          install -m 0755 "${BIN_DIR}/uncentral-seeder" "${STAGE}/uncentral-seeder"
+          install -m 0644 packaging/linux/uncentral.service "${STAGE}/uncentral.service"
+          install -m 0644 README.md "${STAGE}/README.md"
+          tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner \
+            -C dist -czf "dist/uncentral-headless-${VER}-linux-${ARCH}.tar.gz" \
+            "uncentral-headless-${VER}-linux-${ARCH}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-headless-${{ matrix.arch }}
+          path: dist/uncentral-headless-*.tar.gz
+
   package-windows:
     runs-on: windows-latest
     steps:
@@ -176,7 +229,7 @@ jobs:
             dist/*.zip
 
   publish-release:
-    needs: [package-macos, package-linux, package-windows]
+    needs: [package-macos, package-linux, package-linux-headless, package-windows]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:

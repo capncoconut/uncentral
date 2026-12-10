@@ -2027,6 +2027,14 @@ fn spawn_background_scan(
         // waiting behind multi-hundred-GB weights on spinning disks.
         discovered.sort_by_key(|m| m.total_bytes);
 
+        // Open one encrypted SQLite connection for the whole scan pass instead of reopening per
+        // model, cutting file-descriptor churn and WAL checkpoint overhead on large caches.
+        let mut store_opt: Option<EncryptedStore> = master_key
+            .derive_db_key()
+            .ok()
+            .zip(master_key.derive_identity_wrap_key().ok())
+            .and_then(|(dek, wrap)| EncryptedStore::open(&db_path, dek, wrap).ok());
+
         for mut m in discovered {
             if let (Some(repo), Some(rev)) = (m.hf_repo_id.as_deref(), m.hf_revision.as_deref()) {
                 let map = fetch_hf_official_sha256_map_for_kind(
@@ -2039,34 +2047,31 @@ fn spawn_background_scan(
                 apply_official_sha256_map(&mut m, &map);
             }
 
-            let db_p = db_path.clone();
-            let mk = master_key.clone();
+            let store_handle = store_opt.take();
             let hashed = tokio::task::spawn_blocking(move || {
-                let store_opt = mk
-                    .derive_db_key()
-                    .ok()
-                    .zip(mk.derive_identity_wrap_key().ok())
-                    .and_then(|(dek, wrap)| EncryptedStore::open(&db_p, dek, wrap).ok());
                 let concurrency = detect_hash_concurrency_for_path(&m.root_path);
-                if let Err(err) = hash_and_verify_model(&mut m, store_opt.as_ref(), concurrency) {
+                if let Err(err) = hash_and_verify_model(&mut m, store_handle.as_ref(), concurrency)
+                {
                     warn!(model = %m.display_name, error = %err, "hashing failed");
-                    return (m, None);
+                    return (store_handle, m, None);
                 }
-                let synth = synthesize_hybrid_torrent(&m, store_opt.as_ref()).ok();
-                (m, synth)
+                let synth = synthesize_hybrid_torrent(&m, store_handle.as_ref()).ok();
+                (store_handle, m, synth)
             })
             .await;
 
-            if let Ok((ready_model, synth)) = hashed
-                && tx
+            if let Ok((returned_store, ready_model, synth)) = hashed {
+                store_opt = returned_store;
+                if tx
                     .send(IndexUpdate::ModelReady(
                         Box::new(ready_model),
                         synth.map(Box::new),
                     ))
                     .await
                     .is_err()
-            {
-                return;
+                {
+                    return;
+                }
             }
         }
 
