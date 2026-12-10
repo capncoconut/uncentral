@@ -104,7 +104,11 @@ impl ScanRoots {
             push_unique(&mut roots.loose_model_dirs, h.join(".mlx"));
         }
         for extra in extra_dirs {
-            push_unique(&mut roots.loose_model_dirs, extra.clone());
+            if looks_like_hf_hub_dir(extra) {
+                push_unique(&mut roots.huggingface_hub_dirs, extra.clone());
+            } else {
+                push_unique(&mut roots.loose_model_dirs, extra.clone());
+            }
         }
 
         roots
@@ -132,6 +136,17 @@ fn push_unique(list: &mut Vec<PathBuf>, path: PathBuf) {
     if !list.contains(&path) {
         list.push(path);
     }
+}
+
+fn looks_like_hf_hub_dir(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        e.file_name()
+            .to_str()
+            .is_some_and(|n| n.starts_with("models--") || n.starts_with("datasets--"))
+    })
 }
 
 /// Scans all configured roots without blocking the caller's async runtime.

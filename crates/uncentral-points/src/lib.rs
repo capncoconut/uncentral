@@ -3,15 +3,18 @@
 //!
 //! Strictly non-financial in everyday use: no token, no cryptocurrency, no PoW, no wallet required.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uncentral_core::MONOTONIC_BUILD_ID;
 use uncentral_crypto::{
     ContributionProofV1, CryptoError, LocalIdentity, PeerMicroReceipt, RetroClaimAttestation,
-    SignedContributionProof, blake3_merkle_root,
+    SignedContributionProof, blake3_merkle_root, verify_domain_signature,
 };
+
+/// Domain separation prefix for optional signed public leaderboard entries.
+pub const DOMAIN_LEADERBOARD_ENTRY: &[u8] = b"uncentral:leaderboard-entry:v1";
 
 const GIB_F64: f64 = 1_073_741_824.0;
 /// 48-hour grace period for streaks so travel or reboots never feel punishing.
@@ -302,6 +305,137 @@ pub fn export_retroactive_claim_bundle(
     })
 }
 
+/// Optional, self-signed leaderboard submission linking a local anonymous Ed25519 keypair
+/// (optionally paired with a GitHub username from Device Flow) to aggregated contribution stats.
+/// Anyone can verify and rank submissions with zero central server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaderboardEntry {
+    pub schema_version: u16,
+    pub node_pubkey_ed25519_hex: String,
+    pub github_login: Option<String>,
+    pub total_points: u64,
+    pub total_bytes_uploaded: u64,
+    pub month_bytes_uploaded: u64,
+    pub streak_days: u32,
+    pub badges_count: u32,
+    pub proof_count: u64,
+    pub latest_proof_hash_hex: String,
+    pub published_at_unix: i64,
+    pub signature_ed25519_hex: String,
+}
+
+impl LeaderboardEntry {
+    fn canonical_signing_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(160);
+        out.extend_from_slice(&self.schema_version.to_le_bytes());
+        out.extend_from_slice(self.node_pubkey_ed25519_hex.as_bytes());
+        out.push(0);
+        if let Some(ref gh) = self.github_login {
+            out.extend_from_slice(gh.as_bytes());
+        }
+        out.push(0);
+        out.extend_from_slice(&self.total_points.to_le_bytes());
+        out.extend_from_slice(&self.total_bytes_uploaded.to_le_bytes());
+        out.extend_from_slice(&self.month_bytes_uploaded.to_le_bytes());
+        out.extend_from_slice(&self.streak_days.to_le_bytes());
+        out.extend_from_slice(&self.badges_count.to_le_bytes());
+        out.extend_from_slice(&self.proof_count.to_le_bytes());
+        out.extend_from_slice(self.latest_proof_hash_hex.as_bytes());
+        out.push(0);
+        out.extend_from_slice(&self.published_at_unix.to_le_bytes());
+        out
+    }
+}
+
+/// Builds and signs a decentralized [`LeaderboardEntry`] from local points state and hash-chained proofs.
+pub fn build_signed_leaderboard_entry(
+    identity: &LocalIdentity,
+    state: &LocalPointsState,
+    proofs: &[SignedContributionProof],
+    github_login: Option<String>,
+    published_at_unix: i64,
+) -> LeaderboardEntry {
+    let clean_github = github_login
+        .map(|s| s.trim().trim_start_matches('@').to_owned())
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 39
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        });
+
+    let latest_hash = proofs.last().map_or_else(
+        || hex::encode(state.last_proof_hash_blake3),
+        |p| hex::encode(p.proof_hash_blake3()),
+    );
+
+    let mut entry = LeaderboardEntry {
+        schema_version: 1,
+        node_pubkey_ed25519_hex: hex::encode(identity.public_key_bytes()),
+        github_login: clean_github,
+        total_points: state.total_points_milli / 1000,
+        total_bytes_uploaded: state.total_bytes_uploaded,
+        month_bytes_uploaded: state.month_bytes_uploaded,
+        streak_days: state.streak_days,
+        badges_count: state.badges.len() as u32,
+        proof_count: proofs.len() as u64,
+        latest_proof_hash_hex: latest_hash,
+        published_at_unix,
+        signature_ed25519_hex: String::new(),
+    };
+    let sig = identity.sign_domain(DOMAIN_LEADERBOARD_ENTRY, &entry.canonical_signing_bytes());
+    entry.signature_ed25519_hex = hex::encode(sig);
+    entry
+}
+
+/// Verifies an incoming [`LeaderboardEntry`]'s Ed25519 domain signature.
+pub fn verify_leaderboard_entry(entry: &LeaderboardEntry) -> bool {
+    let Ok(pk_vec) = hex::decode(&entry.node_pubkey_ed25519_hex) else {
+        return false;
+    };
+    let Ok(pk): Result<[u8; 32], _> = pk_vec.try_into() else {
+        return false;
+    };
+    let Ok(sig_vec) = hex::decode(&entry.signature_ed25519_hex) else {
+        return false;
+    };
+    let Ok(sig): Result<[u8; 64], _> = sig_vec.try_into() else {
+        return false;
+    };
+    verify_domain_signature(
+        &pk,
+        DOMAIN_LEADERBOARD_ENTRY,
+        &entry.canonical_signing_bytes(),
+        &sig,
+    )
+    .is_ok()
+}
+
+/// Filters out tampered/unsigned entries, deduplicates by node Ed25519 pubkey (keeping each node's
+/// newest submission), and ranks descending by `total_points` then `total_bytes_uploaded`.
+pub fn aggregate_verified_leaderboard(entries: &[LeaderboardEntry]) -> Vec<LeaderboardEntry> {
+    let mut latest_by_node: BTreeMap<String, LeaderboardEntry> = BTreeMap::new();
+    for entry in entries {
+        if !verify_leaderboard_entry(entry) {
+            continue;
+        }
+        let replace = latest_by_node
+            .get(&entry.node_pubkey_ed25519_hex)
+            .is_none_or(|prev| entry.published_at_unix >= prev.published_at_unix);
+        if replace {
+            latest_by_node.insert(entry.node_pubkey_ed25519_hex.clone(), entry.clone());
+        }
+    }
+    let mut ranked: Vec<LeaderboardEntry> = latest_by_node.into_values().collect();
+    ranked.sort_by(|a, b| {
+        b.total_points
+            .cmp(&a.total_points)
+            .then_with(|| b.total_bytes_uploaded.cmp(&a.total_bytes_uploaded))
+            .then_with(|| a.node_pubkey_ed25519_hex.cmp(&b.node_pubkey_ed25519_hex))
+    });
+    ranked
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -367,5 +501,61 @@ mod tests {
         .unwrap();
         assert_eq!(bundle.total_verified_bytes, 3_000_000_000);
         assert_eq!(bundle.claim_attestation.chain_id, BASE_MAINNET_CHAIN_ID);
+    }
+
+    #[test]
+    fn signed_leaderboard_verifies_deduplicates_ranks_and_rejects_tamper() {
+        let alice = LocalIdentity::generate();
+        let bob = LocalIdentity::generate();
+
+        let st_alice_old = LocalPointsState {
+            total_points_milli: 120_000,
+            total_bytes_uploaded: 5_000_000_000,
+            month_bytes_uploaded: 2_000_000_000,
+            streak_days: 3,
+            ..Default::default()
+        };
+        let st_alice_new = LocalPointsState {
+            total_points_milli: 450_000,
+            total_bytes_uploaded: 20_000_000_000,
+            month_bytes_uploaded: 10_000_000_000,
+            streak_days: 7,
+            ..Default::default()
+        };
+        let st_bob = LocalPointsState {
+            total_points_milli: 900_000,
+            total_bytes_uploaded: 40_000_000_000,
+            month_bytes_uploaded: 15_000_000_000,
+            streak_days: 14,
+            ..Default::default()
+        };
+
+        let e_alice_old = build_signed_leaderboard_entry(
+            &alice,
+            &st_alice_old,
+            &[],
+            Some(String::from("@alice-dev")),
+            1_760_000_000,
+        );
+        let e_alice_new = build_signed_leaderboard_entry(
+            &alice,
+            &st_alice_new,
+            &[],
+            Some(String::from("alice-dev")),
+            1_760_010_000,
+        );
+        let e_bob = build_signed_leaderboard_entry(&bob, &st_bob, &[], None, 1_760_005_000);
+        let mut tampered = e_alice_new.clone();
+        tampered.total_points = 999_999_999;
+
+        assert!(verify_leaderboard_entry(&e_alice_new));
+        assert!(!verify_leaderboard_entry(&tampered));
+
+        let ranked = aggregate_verified_leaderboard(&[e_alice_old, tampered, e_alice_new, e_bob]);
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(ranked[0].total_points, 900);
+        assert_eq!(ranked[0].github_login, None);
+        assert_eq!(ranked[1].total_points, 450);
+        assert_eq!(ranked[1].github_login.as_deref(), Some("alice-dev"));
     }
 }

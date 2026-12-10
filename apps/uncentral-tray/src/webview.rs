@@ -24,10 +24,28 @@ include!(concat!(env!("OUT_DIR"), "/embedded_web.rs"));
 #[serde(tag = "type", rename_all = "snake_case")]
 enum InboundWebMessage {
     Ready,
-    SetSharing { enabled: bool },
-    SetStrength { strength: String },
-    SetStealth { enabled: bool },
-    SetModelSeeding { id: String, enabled: bool },
+    SetSharing {
+        enabled: bool,
+    },
+    SetStrength {
+        strength: String,
+    },
+    SetStealth {
+        enabled: bool,
+    },
+    SetModelSeeding {
+        id: String,
+        enabled: bool,
+    },
+    Download {
+        repo_id: String,
+        #[serde(default)]
+        rev: Option<String>,
+        #[serde(default)]
+        is_dataset: bool,
+        #[serde(default)]
+        magnet: Option<String>,
+    },
     Rescan,
     Panic,
 }
@@ -126,6 +144,26 @@ impl DesktopWindow {
                         let _ = ipc_proxy.send_event(UserEvent::WebAction(
                             UiAction::SetModelSeeding(id, enabled),
                         ));
+                    }
+                    Ok(InboundWebMessage::Download {
+                        repo_id,
+                        rev,
+                        is_dataset,
+                        magnet,
+                    }) => {
+                        let clean_repo = repo_id.trim().to_owned();
+                        if !clean_repo.is_empty() {
+                            let _ = ipc_proxy.send_event(UserEvent::WebAction(
+                                UiAction::StartDownload {
+                                    repo_id: clean_repo,
+                                    rev: rev
+                                        .filter(|r| !r.trim().is_empty())
+                                        .unwrap_or_else(|| String::from("main")),
+                                    is_dataset,
+                                    magnet: magnet.filter(|m| !m.trim().is_empty()),
+                                },
+                            ));
+                        }
                     }
                     Ok(InboundWebMessage::Rescan) => {
                         let _ = ipc_proxy.send_event(UserEvent::WebAction(UiAction::RescanNow));

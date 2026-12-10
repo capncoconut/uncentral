@@ -1,8 +1,8 @@
 # Uncentral
 
-Setup-free, anonymous-first peer-to-peer seeding and fetching for open-weight AI models.
+Setup-free, anonymous-first peer-to-peer seeding and fetching for open-weight AI models and verified pure-data datasets.
 
-Uncentral detects models already cached by Hugging Face Hub, Ollama, LM Studio, and MLX, verifies official SHA-256 digests, auto-seeds clearly permissive SPDX licenses (keeping restricted models manual-only), publishes and discovers decentralized model listings over **Nostr (NIP-94)**, and transfers weights over **Pirate Face-compatible hybrid BitTorrent v2/v1** swarms with **Hugging Face BEP-19 web seeds**.
+Uncentral detects models and datasets already cached by Hugging Face Hub, Ollama, LM Studio, and MLX, verifies official SHA-256 and BEP-52 Merkle digests, enforces a 5-layer pure-data anti-malware guard on datasets, auto-seeds clearly permissive SPDX licenses (keeping restricted models manual-only), publishes and discovers listings over **Nostr (NIP-94)**, and transfers weights over **Pirate Face-compatible hybrid BitTorrent v2/v1** swarms (Mainline DHT, NAT-PMP/UPnP, PEX, `ut_metadata`, LAN LSD, and **Hugging Face BEP-19 web seeds** with automatic HF-offline P2P fallback).
 
 ![Uncentral live transfers and seeding overview](docs/screenshots/transfers-dark.png)
 
@@ -40,14 +40,29 @@ Download packaged apps from [GitHub Releases](https://github.com/wrong-nebula/un
 ## Quick Start (CLI & AI Agents)
 
 ```bash
-# Scan & verify local models (read-only)
+# Scan & verify local models & pure-data datasets (read-only)
 uncentral-ctl scan --verify --json
 
-# Ensure a model exists in ~/.cache/huggingface/hub (instant hit if already cached)
+# Ensure a model or pure-data dataset exists in ~/.cache/huggingface/hub (auto P2P fallback if HF is down)
 uncentral-ctl ensure Qwen/Qwen2.5-Coder-7B-Instruct --verify --json
+uncentral-ctl ensure open/clean-corpus --dataset --verify --json
 
-# Check live Pirate Face swarm metadata for a Hugging Face repo
-uncentral-ctl pirateface Qwen/Qwen2.5-Coder-7B-Instruct --json
+# Direct zero-HF P2P install from a BitTorrent magnet URI (BEP-5 DHT + LAN LSD + BEP-9 ut_metadata + BEP-52)
+uncentral-ctl download-magnet "magnet:?xt=urn:btih:..." --repo-id org/model
+
+# Local transparent HF_ENDPOINT mirror (zero code changes in transformers, vLLM, MLX, datasets)
+uncentral-ctl mirror --port 7869
+HF_ENDPOINT=http://127.0.0.1:7869 python -c "from transformers import AutoModel; ..."
+
+# Publish a local model or pure-data dataset to BitTorrent + anonymous Nostr NIP-94 (no HF account needed)
+uncentral-ctl publish ./my-dataset --repo-id org/my-dataset --dataset --broadcast
+
+# Optional verifiable Ed25519 + Nostr NIP-78 leaderboard (anonymous by default, optional GitHub Device Flow)
+uncentral-ctl leaderboard
+uncentral-ctl leaderboard --publish --link-github --client-id <github_oauth_client_id>
+
+# Verify 2-of-3 Ed25519 signed release updates (GitHub Releases or IPFS/IPNS mirror)
+uncentral-ctl check-update --pubkey <key1_hex> --pubkey <key2_hex>
 
 # Wire SKILL.md + MCP (`uncentral-ctl mcp`) into Pi, OMP, Hermes, OpenCode, OpenClaw, Grok Build, Codex, Claude Code, Cursor
 uncentral-ctl agent install
@@ -69,6 +84,9 @@ packaging/linux/build-appimage.sh 0.1.0 target/release
 
 # Windows (.msi + portable .zip, in PowerShell)
 .\packaging\windows\package.ps1 -Version 0.1.0 -BinDir target\release
+
+# Static IPFS / IPNS web catalog
+packaging/ipfs/publish-ipfs.sh
 ```
 
 ## Contributing & Security

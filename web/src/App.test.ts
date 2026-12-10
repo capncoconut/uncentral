@@ -195,3 +195,75 @@ test("minimal 3-step onboarding updates seeding strength and closes cleanly", as
   expect(screen.queryByText("Connect your AI agent")).toBeNull();
   expect(screen.getByText(/helpful mode/i)).toBeTruthy();
 });
+
+test("native desktop mode renders live telemetry, dataset quarantine reasons, and sends download IPC", async () => {
+  const user = userEvent.setup();
+  const sent: string[] = [];
+  window.ipc = {
+    postMessage: (msg: string) => {
+      sent.push(msg);
+    },
+  };
+  window.__uncentralLatestSnapshot = {
+    headline: "Uncentral · Sharing 1 models · 1.2 GB this month",
+    adaptiveReason: "AC power · balanced",
+    identityFingerprint: "a1b2c3d4e5f6",
+    pointsTotal: 250,
+    streakDays: 4,
+    sharedBytesMonth: 1_200_000_000,
+    currentUploadBps: 4_500_000,
+    totalConnectedPeers: 3,
+    sharingEnabled: true,
+    strength: "balanced",
+    stealthMode: false,
+    panicActive: false,
+    scanning: false,
+    models: [
+      {
+        id: "hf-dataset:evil/trojan@main",
+        name: "dataset:evil/trojan",
+        repoId: "evil/trojan",
+        ecosystem: "Hugging Face Dataset",
+        sizeBytes: 4096,
+        license: "MIT",
+        autoSeedEligible: true,
+        verified: false,
+        corrupted: true,
+        quarantineReason: "loader.py: blocked unsafe dataset file: disallowed extension",
+        seedingEnabled: false,
+      },
+    ],
+    activeDownloads: [],
+  };
+
+  render(App, {
+    initialTab: "transfers",
+    nativeMode: true,
+    connectRelays: false,
+  });
+
+  expect(await screen.findByText("Quarantined")).toBeTruthy();
+  expect(
+    screen.getByText(/loader\.py: blocked unsafe dataset file/i)
+  ).toBeTruthy();
+
+  const input = screen.getByLabelText("Install model or dataset (HF repo or magnet URI)");
+  await user.type(input, "open/clean-corpus");
+  const dsToggle = screen.getByRole("switch", { name: "Install as pure-data dataset" });
+  await user.click(dsToggle);
+  const dlBtn = screen.getByRole("button", { name: "Download" });
+  await user.click(dlBtn);
+
+  const parsed = sent.map((s) => JSON.parse(s));
+  expect(
+    parsed.some(
+      (msg) =>
+        msg.type === "download" &&
+        msg.repo_id === "open/clean-corpus" &&
+        msg.is_dataset === true
+    )
+  ).toBe(true);
+
+  delete window.ipc;
+  delete window.__uncentralLatestSnapshot;
+});

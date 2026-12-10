@@ -15,6 +15,7 @@ libtorrent = ["uncentral-libtorrent-sys/libtorrent"]
 [dependencies]
 uncentral-core = { workspace = true }
 uncentral-crypto = { workspace = true }
+uncentral-discovery = { workspace = true }
 uncentral-hasher = { workspace = true }
 uncentral-ipc = { workspace = true }
 uncentral-platform = { workspace = true }
@@ -33,4 +34,3 @@ tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
-uncentral-discovery = { workspace = true }

@@ -5106,10 +5106,12 @@ dependencies = [
  "uncentral-crypto",
  "uncentral-discovery",
  "uncentral-hasher",
+ "uncentral-license",
  "uncentral-platform",
  "uncentral-points",
  "uncentral-scanner",
  "uncentral-storage",
+ "walkdir",
 ]
 
 [[package]]
@@ -5203,7 +5205,9 @@ dependencies = [
  "tokio-tungstenite",
  "tracing",
  "uncentral-core",
+ "uncentral-crypto",
  "uncentral-hasher",
+ "uncentral-points",
  "uncentral-scanner",
  "url",
  "zeroize",
@@ -5378,6 +5382,7 @@ dependencies = [
  "tracing-subscriber",
  "tray-icon",
  "uncentral-adaptive",
+ "uncentral-agent",
  "uncentral-cli",
  "uncentral-core",
  "uncentral-crypto",
@@ -5396,12 +5401,16 @@ dependencies = [
 name = "uncentral-updater"
 version = "0.1.1"
 dependencies = [
+ "futures-util",
  "hex",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
+ "uncentral-core",
  "uncentral-crypto",
 ]
 

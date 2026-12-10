@@ -4,14 +4,21 @@ use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::Path;
+use std::time::Duration;
 
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
+use tokio::io::AsyncWriteExt;
+use uncentral_core::NetworkMode;
 use uncentral_crypto::{ct_eq_32, verify_domain_signature};
 
 /// Domain separation prefix for signed release manifests.
 pub const DOMAIN_RELEASE_MANIFEST: &[u8] = b"uncentral:release-manifest:v1";
+/// Default GitHub Releases signed update manifest URL (can be overridden with an IPFS/IPNS mirror).
+pub const DEFAULT_UPDATE_MANIFEST_URL: &str = "https://github.com/wrong-nebula/uncentral/releases/latest/download/release-manifest.signed.json";
+const MAX_ENVELOPE_BYTES: usize = 256 * 1024;
 
 /// Update verification errors.
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -33,6 +40,10 @@ pub enum UpdateError {
     ParseError(String),
     #[error("io error: {0}")]
     Io(String),
+    #[error("network or transport error: {0}")]
+    Network(String),
+    #[error("unsafe update URL rejected (HTTPS required): {0}")]
+    UnsafeUrl(String),
 }
 
 /// Platform-specific binary artifact entry inside a signed release manifest.
@@ -197,6 +208,185 @@ impl UpdateVerifier {
     }
 }
 
+/// Returns the canonical platform artifact key for the current OS & CPU architecture.
+pub const fn current_platform_tag() -> &'static str {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        "macos-arm64"
+    }
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    {
+        "macos-x86_64"
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        "linux-x86_64"
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        "linux-aarch64"
+    }
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    {
+        "windows-x86_64"
+    }
+    #[cfg(not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "macos", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "aarch64"),
+        all(target_os = "windows", target_arch = "x86_64"),
+    )))]
+    {
+        "unknown"
+    }
+}
+
+fn validate_update_url(url: &str) -> Result<(), UpdateError> {
+    let trimmed = url.trim();
+    if trimmed.starts_with("https://")
+        || trimmed.starts_with("http://127.0.0.1")
+        || trimmed.starts_with("http://localhost")
+        || trimmed.starts_with("http://[::1]")
+    {
+        Ok(())
+    } else {
+        Err(UpdateError::UnsafeUrl(trimmed.to_owned()))
+    }
+}
+
+fn build_update_client(network_mode: &NetworkMode) -> Result<reqwest::Client, UpdateError> {
+    let mut builder = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .referer(false)
+        .user_agent(if network_mode.is_stealth() {
+            "Mozilla/5.0"
+        } else {
+            "Uncentral-Updater/0.1"
+        });
+    if let Some(proxy_url) = network_mode
+        .stealth_socks5h_proxy()
+        .map_err(|e| UpdateError::Network(format!("{e} (fail-closed in Stealth mode)")))?
+    {
+        let proxy =
+            reqwest::Proxy::all(&proxy_url).map_err(|e| UpdateError::Network(e.to_string()))?;
+        builder = builder.no_proxy().proxy(proxy);
+    }
+    builder
+        .build()
+        .map_err(|e| UpdateError::Network(e.to_string()))
+}
+
+/// Fetches a signed release envelope JSON from GitHub Releases or an IPFS/IPNS HTTPS gateway,
+/// enforcing HTTPS-only, Stealth `socks5h://` fail-closed routing, and a 256 KiB payload bound.
+pub async fn fetch_signed_envelope(
+    envelope_url: &str,
+    network_mode: &NetworkMode,
+) -> Result<SignedReleaseEnvelope, UpdateError> {
+    validate_update_url(envelope_url)?;
+    let client = build_update_client(network_mode)?;
+    let resp = client
+        .get(envelope_url)
+        .send()
+        .await
+        .map_err(|e| UpdateError::Network(e.to_string()))?
+        .error_for_status()
+        .map_err(|e| UpdateError::Network(e.to_string()))?;
+
+    let mut body = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk.map_err(|e| UpdateError::Network(e.to_string()))?;
+        if body.len().saturating_add(bytes.len()) > MAX_ENVELOPE_BYTES {
+            return Err(UpdateError::ParseError(String::from(
+                "signed release envelope exceeds 256 KiB safety limit",
+            )));
+        }
+        body.extend_from_slice(&bytes);
+    }
+    serde_json::from_slice(&body).map_err(|e| UpdateError::ParseError(e.to_string()))
+}
+
+/// Fetches and cryptographically verifies a release envelope against threshold Ed25519 maintainer
+/// keys and anti-rollback build ID, returning the verified [`ReleaseManifest`] and matching
+/// platform [`ReleaseArtifact`].
+pub async fn check_for_update(
+    envelope_url: &str,
+    verifier: &UpdateVerifier,
+    platform: &str,
+    network_mode: &NetworkMode,
+) -> Result<(ReleaseManifest, ReleaseArtifact), UpdateError> {
+    let envelope = fetch_signed_envelope(envelope_url, network_mode).await?;
+    let manifest = verifier.verify_envelope(&envelope)?;
+    let artifact = manifest
+        .artifacts
+        .iter()
+        .find(|a| a.platform == platform)
+        .cloned()
+        .ok_or_else(|| UpdateError::MissingPlatformArtifact(platform.to_owned()))?;
+    validate_update_url(&artifact.url)?;
+    Ok((manifest, artifact))
+}
+
+/// Streams a signed release artifact to `dest_path` and verifies exact size + constant-time SHA-256.
+/// Deletes `dest_path` automatically if verification fails.
+pub async fn download_and_verify_artifact(
+    manifest: &ReleaseManifest,
+    platform: &str,
+    dest_path: &Path,
+    network_mode: &NetworkMode,
+) -> Result<ReleaseArtifact, UpdateError> {
+    let artifact = manifest
+        .artifacts
+        .iter()
+        .find(|a| a.platform == platform)
+        .cloned()
+        .ok_or_else(|| UpdateError::MissingPlatformArtifact(platform.to_owned()))?;
+    validate_update_url(&artifact.url)?;
+
+    let client = build_update_client(network_mode)?;
+    let resp = client
+        .get(&artifact.url)
+        .send()
+        .await
+        .map_err(|e| UpdateError::Network(e.to_string()))?
+        .error_for_status()
+        .map_err(|e| UpdateError::Network(e.to_string()))?;
+
+    let mut file = tokio::fs::File::create(dest_path)
+        .await
+        .map_err(|e| UpdateError::Io(e.to_string()))?;
+    let mut written: u64 = 0;
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk.map_err(|e| UpdateError::Network(e.to_string()))?;
+        written = written.saturating_add(bytes.len() as u64);
+        if artifact.size_bytes > 0 && written > artifact.size_bytes {
+            drop(file);
+            let _ = std::fs::remove_file(dest_path);
+            return Err(UpdateError::ArtifactSizeMismatch {
+                expected: artifact.size_bytes,
+                actual: written,
+            });
+        }
+        file.write_all(&bytes)
+            .await
+            .map_err(|e| UpdateError::Io(e.to_string()))?;
+    }
+    file.flush()
+        .await
+        .map_err(|e| UpdateError::Io(e.to_string()))?;
+    drop(file);
+
+    match UpdateVerifier::verify_artifact_file(manifest, platform, dest_path) {
+        Ok(verified) => Ok(verified),
+        Err(err) => {
+            let _ = std::fs::remove_file(dest_path);
+            Err(err)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -326,5 +516,114 @@ mod tests {
             UpdateVerifier::verify_artifact_file(&bad_hash, "aarch64-apple-darwin", &artifact_path),
             Err(UpdateError::ArtifactDigestMismatch { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn fetches_verifies_and_downloads_signed_update_and_fails_closed_in_stealth() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use uncentral_core::StealthConfig;
+
+        let k1 = LocalIdentity::generate();
+        let k2 = LocalIdentity::generate();
+        let k3 = LocalIdentity::generate();
+
+        let payload = b"uncentral-v0.2.0-verified-binary-bytes";
+        let payload_sha = hex::encode(Sha256::digest(payload));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let manifest = ReleaseManifest {
+            version: String::from("0.2.0"),
+            monotonic_build_id: 999,
+            published_at_unix: 1_760_000_000,
+            release_notes: String::from("Signed release test"),
+            artifacts: vec![ReleaseArtifact {
+                platform: String::from(current_platform_tag()),
+                url: format!("http://{addr}/artifact.bin"),
+                sha256_hex: payload_sha,
+                size_bytes: payload.len() as u64,
+            }],
+        };
+        let manifest_json = serde_json::to_string(&manifest).unwrap();
+        let envelope = SignedReleaseEnvelope {
+            manifest_json: manifest_json.clone(),
+            signatures: vec![
+                sign_manifest(&manifest_json, &k1, "k1"),
+                sign_manifest(&manifest_json, &k2, "k2"),
+            ],
+        };
+        let env_bytes = serde_json::to_vec(&envelope).unwrap();
+        let payload_vec = payload.to_vec();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut req = [0u8; 1024];
+                let n = s.read(&mut req).await.unwrap_or(0);
+                let text = String::from_utf8_lossy(&req[..n]);
+                let body = if text.starts_with("GET /artifact.bin") {
+                    &payload_vec
+                } else {
+                    &env_bytes
+                };
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(hdr.as_bytes()).await;
+                let _ = s.write_all(body).await;
+            }
+        });
+
+        let verifier = UpdateVerifier::new(
+            vec![
+                k1.public_key_bytes(),
+                k2.public_key_bytes(),
+                k3.public_key_bytes(),
+            ],
+            2,
+            10,
+        );
+        let url = format!("http://{addr}/release-manifest.signed.json");
+
+        // Stealth without SOCKS5 proxy must fail closed
+        let stealth_no_proxy = NetworkMode::Stealth(StealthConfig {
+            socks5_proxy: None,
+            vpn_interface: None,
+            prefer_onion_relays: true,
+        });
+        assert!(matches!(
+            check_for_update(&url, &verifier, current_platform_tag(), &stealth_no_proxy).await,
+            Err(UpdateError::Network(_))
+        ));
+
+        // Everyday mode fetches, verifies 2-of-3 Ed25519 signatures, and downloads verified binary
+        let (verified_manifest, _) = check_for_update(
+            &url,
+            &verifier,
+            current_platform_tag(),
+            &NetworkMode::Everyday,
+        )
+        .await
+        .unwrap();
+        assert_eq!(verified_manifest.version, "0.2.0");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let out_file = tmp.path().join("uncentral.bin");
+        let verified_art = download_and_verify_artifact(
+            &verified_manifest,
+            current_platform_tag(),
+            &out_file,
+            &NetworkMode::Everyday,
+        )
+        .await
+        .unwrap();
+        assert_eq!(verified_art.size_bytes, payload.len() as u64);
+        assert_eq!(std::fs::read(&out_file).unwrap(), payload);
+
+        server.abort();
     }
 }

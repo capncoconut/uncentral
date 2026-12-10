@@ -28,6 +28,9 @@ export interface TransferItem {
   enabled: boolean;
   note: string;
   justFinished?: boolean;
+  quarantined?: boolean;
+  quarantineReason?: string;
+  isDataset?: boolean;
 }
 
 export const DEMO_MODELS: CatalogModel[] = [

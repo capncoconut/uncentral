@@ -38,6 +38,7 @@ const PEER_IDLE_READ_TIMEOUT: Duration = Duration::from_secs(120);
 const PEER_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const UT_METADATA_PIECE_SIZE: usize = 16 * 1024;
 const LOCAL_UT_METADATA_ID: u8 = 1;
+const LOCAL_UT_PEX_ID: u8 = 2;
 
 #[derive(Debug, Clone)]
 enum SliceSource {
@@ -64,6 +65,7 @@ struct ActiveSeed {
     connected_peers: AtomicU64,
     estimated_seeders: AtomicU64,
     next_super_piece: AtomicU64,
+    recent_peers: Mutex<Vec<SocketAddrV4>>,
 }
 
 impl ActiveSeed {
@@ -227,8 +229,15 @@ impl NativeSwarmEngine {
 
         // Spawn BEP-14 LSD LAN announcer (exits/drops UDP socket whenever Stealth disables UDP)
         let lsd_state = Arc::clone(&state);
+        let lsd_udp_rx = udp_control_rx.clone();
         tokio::spawn(async move {
-            run_lsd_beacon_loop(lsd_state, listen_port, udp_control_rx).await;
+            run_lsd_beacon_loop(lsd_state, listen_port, lsd_udp_rx).await;
+        });
+
+        // Spawn WAN NAT-PMP/UPnP port mapper + BEP-5 DHT `announce_peer` loop (0 sockets in Stealth)
+        let wan_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            run_wan_dht_and_nat_loop(wan_state, listen_port, udp_control_rx).await;
         });
 
         info!(
@@ -428,6 +437,7 @@ impl TorrentEngine for NativeSwarmEngine {
             connected_peers: AtomicU64::new(0),
             estimated_seeders: AtomicU64::new(1),
             next_super_piece: AtomicU64::new(0),
+            recent_peers: Mutex::new(Vec::new()),
         });
 
         let mut by_wire = self
@@ -505,7 +515,7 @@ impl TorrentEngine for NativeSwarmEngine {
 /// Handles a single inbound BitTorrent Peer Wire TCP connection (BEP-3 + BEP-16 super-seeding).
 async fn handle_peer_connection(
     mut stream: TcpStream,
-    _addr: SocketAddr,
+    addr: SocketAddr,
     state: Arc<SharedState>,
 ) -> std::io::Result<()> {
     // 1. Read 68-byte BitTorrent handshake with bounded timeout (blocks Slowloris)
@@ -544,6 +554,22 @@ async fn handle_peer_connection(
     seed.connected_peers.fetch_add(1, Ordering::Relaxed);
     let _peer_guard = PeerCountGuard(Arc::clone(&seed));
 
+    // Record IPv4 peer in ring buffer for BEP-11 PEX (Everyday mode only)
+    if !state.stealth_active.load(Ordering::Acquire)
+        && let SocketAddr::V4(v4) = addr
+    {
+        let mut rp = seed
+            .recent_peers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !rp.contains(&v4) {
+            if rp.len() >= 64 {
+                rp.remove(0);
+            }
+            rp.push(v4);
+        }
+    }
+
     // 2. Send our 68-byte handshake (BEP-10 extension bit set; fresh random peer_id in Stealth mode)
     let mut reply_hs = [0u8; 68];
     reply_hs[..20].copy_from_slice(BT_PROTOCOL_HEADER);
@@ -561,7 +587,7 @@ async fn handle_peer_connection(
             std::io::Error::new(std::io::ErrorKind::TimedOut, "handshake write timeout")
         })??;
 
-    // 2b. If peer advertises BEP-10 extensions and we have `info_bytes`, announce `ut_metadata`
+    // 2b. If peer advertises BEP-10 extensions, announce `ut_metadata` (+ `ut_pex` in Everyday mode)
     let peer_supports_bep10 = (hs[25] & 0x10) != 0;
     if peer_supports_bep10 && !seed.info_bytes.is_empty() {
         let mut m = BTreeMap::new();
@@ -569,6 +595,12 @@ async fn handle_peer_connection(
             b"ut_metadata".to_vec(),
             BencodeValue::Int(i64::from(LOCAL_UT_METADATA_ID)),
         );
+        if !state.stealth_active.load(Ordering::Acquire) {
+            m.insert(
+                b"ut_pex".to_vec(),
+                BencodeValue::Int(i64::from(LOCAL_UT_PEX_ID)),
+            );
+        }
         let mut ext_hs = BTreeMap::new();
         ext_hs.insert(b"m".to_vec(), BencodeValue::Dict(m));
         ext_hs.insert(
@@ -650,19 +682,51 @@ async fn handle_peer_connection(
             })??;
 
         match payload.as_slice() {
-            // BEP-10 extended handshake: capture peer's `ut_metadata` extension message ID
+            // BEP-10 extended handshake: capture peer's `ut_metadata` & `ut_pex` extension IDs
             [20, 0, rest @ ..] => {
                 if let Ok(val) = BencodeValue::decode(rest)
-                    && let Some(id) = val
+                    && let Some(m) = val
                         .as_dict()
                         .and_then(|d| d.get(b"m".as_slice()))
                         .and_then(BencodeValue::as_dict)
-                        .and_then(|m| m.get(b"ut_metadata".as_slice()))
+                {
+                    if let Some(id) = m
+                        .get(b"ut_metadata".as_slice())
                         .and_then(BencodeValue::as_int)
                         .and_then(|n| u8::try_from(n).ok())
                         .filter(|&n| n > 0)
-                {
-                    peer_ut_metadata_id = id;
+                    {
+                        peer_ut_metadata_id = id;
+                    }
+                    if !state.stealth_active.load(Ordering::Acquire)
+                        && let Some(pex_id) = m
+                            .get(b"ut_pex".as_slice())
+                            .and_then(BencodeValue::as_int)
+                            .and_then(|n| u8::try_from(n).ok())
+                            .filter(|&n| n > 0)
+                    {
+                        let peers_snapshot: Vec<SocketAddrV4> = {
+                            let rp = seed
+                                .recent_peers
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            rp.iter()
+                                .copied()
+                                .filter(|p| SocketAddr::V4(*p) != addr)
+                                .collect()
+                        };
+                        if !peers_snapshot.is_empty() {
+                            let pex_payload =
+                                uncentral_discovery::p2p::encode_pex_added_ipv4(&peers_snapshot);
+                            let frame_len = (2 + pex_payload.len()) as u32;
+                            let _ = tokio::time::timeout(PEER_WRITE_TIMEOUT, async {
+                                stream.write_all(&frame_len.to_be_bytes()).await?;
+                                stream.write_all(&[20u8, pex_id]).await?;
+                                stream.write_all(&pex_payload).await
+                            })
+                            .await;
+                        }
+                    }
                 }
             }
             // BEP-9 `ut_metadata` request (msg_type == 0) -> serve 16 KiB slice of `info_bytes`
@@ -907,6 +971,103 @@ async fn run_lsd_beacon_loop(
                         drop(sock);
                         break;
                     }
+                }
+            }
+        }
+    }
+}
+
+/// WAN survivability loop: establishes NAT-PMP/UPnP TCP port forwarding and announces active
+/// infohashes to Mainline DHT (BEP-5 `announce_peer`). Strictly disabled (0 sockets) in Stealth.
+async fn run_wan_dht_and_nat_loop(
+    state: Arc<SharedState>,
+    listen_port: u16,
+    mut udp_rx: watch::Receiver<bool>,
+) {
+    let mut active_mapping: Option<uncentral_discovery::nat::NatMapping> = None;
+
+    // Brief startup grace so fast local tests and instant shutdowns never touch WAN routers
+    tokio::select! {
+        () = tokio::time::sleep(Duration::from_secs(3)) => {}
+        res = udp_rx.changed() => {
+            if res.is_err() {
+                return;
+            }
+        }
+    }
+
+    loop {
+        if !*udp_rx.borrow() {
+            // Entering Stealth mode: immediately release any router port forward and hold 0 UDP sockets
+            if let Some(m) = active_mapping.take() {
+                uncentral_discovery::nat::unmap_tcp_port(&m).await;
+            }
+            if udp_rx.changed().await.is_err() {
+                break;
+            }
+            continue;
+        }
+
+        let paused = state
+            .budget
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .paused;
+        let mode = state
+            .network_mode
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+
+        if !paused && !mode.is_stealth() {
+            // Refresh NAT-PMP / UPnP TCP mapping (30-minute lease)
+            if let Some(mapped) =
+                uncentral_discovery::nat::map_tcp_port(listen_port, 1800, &mode).await
+            {
+                active_mapping = Some(mapped);
+            }
+            let announce_port = active_mapping
+                .as_ref()
+                .map_or(listen_port, |m| m.external_port);
+
+            // Announce every active torrent infohash to Mainline DHT (BEP-5)
+            let active_hashes: Vec<HybridInfoHash> = {
+                let map = state
+                    .seeds_by_model_id
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                map.values().map(|s| s.infohash).collect()
+            };
+            for ih in active_hashes {
+                if !*udp_rx.borrow() {
+                    break;
+                }
+                let count = uncentral_discovery::p2p::announce_peer_dht(
+                    ih,
+                    announce_port,
+                    &mode,
+                    Duration::from_secs(5),
+                )
+                .await;
+                if count > 0 {
+                    debug!(
+                        infohash = %ih.canonical_id(),
+                        nodes = count,
+                        port = announce_port,
+                        "announced seed on Mainline DHT"
+                    );
+                }
+            }
+        }
+
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_secs(900)) => {}
+            res = udp_rx.changed() => {
+                if res.is_err() {
+                    if let Some(m) = active_mapping.take() {
+                        uncentral_discovery::nat::unmap_tcp_port(&m).await;
+                    }
+                    return;
                 }
             }
         }
@@ -1283,6 +1444,96 @@ mod tests {
         assert_eq!(
             std::fs::read(dl_dir.path().join("eval.jsonl")).unwrap(),
             jl_bytes
+        );
+    }
+
+    #[tokio::test]
+    async fn end_to_end_parallel_multi_peer_swarm_with_bep52_verification() {
+        use uncentral_core::{
+            DetectedModel, LicensePolicy, ModelEcosystem, ModelFile, VerificationStatus,
+        };
+        use uncentral_hasher::synthesize_hybrid_torrent;
+
+        let seed_dir = tempfile::tempdir().unwrap();
+        // ~1.5 MiB weight file across multiple 256 KiB pieces (PirateFaceCompat / small tier)
+        let mut weights = vec![0u8; 6 * 262_144 + 777];
+        for (i, b) in weights.iter_mut().enumerate() {
+            *b = ((i * 31 + 17) & 0xFF) as u8;
+        }
+        let weights_path = seed_dir.path().join("model.safetensors");
+        std::fs::write(&weights_path, &weights).unwrap();
+
+        let model = DetectedModel {
+            id: String::from("hf:org/multi-peer@main"),
+            display_name: String::from("org/multi-peer"),
+            hf_repo_id: Some(String::from("org/multi-peer")),
+            hf_revision: Some(String::from("main")),
+            architecture: Some(String::from("qwen2")),
+            ecosystem: ModelEcosystem::HuggingFace,
+            root_path: seed_dir.path().to_path_buf(),
+            files: vec![ModelFile {
+                relative_path: String::from("model.safetensors"),
+                disk_path: weights_path.clone(),
+                size_bytes: weights.len() as u64,
+                mtime_ns: 1,
+                official_sha256: None,
+                blake3_hex: None,
+                computed_sha256: None,
+            }],
+            total_bytes: weights.len() as u64,
+            license: LicensePolicy::AutoSeedPermissive {
+                spdx_id: String::from("Apache-2.0"),
+            },
+            verification: VerificationStatus::HashedLocalOnly { hashed_files: 1 },
+            infohash: None,
+            web_seed_url: None,
+            seeding_enabled: true,
+        };
+
+        let synth = synthesize_hybrid_torrent(&model, None).unwrap();
+
+        // Spawn 2 independent seeders hosting the same hybrid v1+v2 torrent
+        let seeder_a = NativeSwarmEngine::start(0, false).await.unwrap();
+        let seeder_b = NativeSwarmEngine::start(0, false).await.unwrap();
+        for seeder in [&seeder_a, &seeder_b] {
+            seeder
+                .add_seed(SeedSpec {
+                    model_id: model.id.clone(),
+                    infohash: synth.infohash,
+                    torrent_bytes: synth.torrent_bytes.clone(),
+                    file_paths: vec![(String::from("model.safetensors"), weights_path.clone())],
+                    web_seed_url: None,
+                    super_seeding: false,
+                })
+                .unwrap();
+        }
+
+        let peers: Vec<SocketAddr> = vec![
+            format!("127.0.0.1:{}", seeder_a.listen_port())
+                .parse()
+                .unwrap(),
+            format!("127.0.0.1:{}", seeder_b.listen_port())
+                .parse()
+                .unwrap(),
+        ];
+
+        let dl_dir = tempfile::tempdir().unwrap();
+        let res = uncentral_discovery::p2p::download_from_peers(
+            synth.infohash,
+            &peers,
+            None,
+            dl_dir.path(),
+            false,
+            &NetworkMode::Everyday,
+        )
+        .await
+        .expect("parallel multi-peer BEP-9 + BEP-3 + BEP-52 download must succeed");
+
+        assert_eq!(res.files.len(), 1);
+        assert!(res.peers_used >= 1);
+        assert_eq!(
+            std::fs::read(dl_dir.path().join("model.safetensors")).unwrap(),
+            weights
         );
     }
 }

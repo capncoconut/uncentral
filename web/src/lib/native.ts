@@ -1,3 +1,12 @@
+export interface NativeDownloadJob {
+  id: string;
+  repoId: string;
+  isDataset: boolean;
+  status: "downloading" | "completed" | "failed" | string;
+  source: string;
+  message: string;
+}
+
 export interface NativeModelSnapshot {
   id: string;
   name: string;
@@ -15,7 +24,12 @@ export interface NativeModelSnapshot {
   autoSeedEligible: boolean;
   verified: boolean;
   corrupted: boolean;
+  quarantineReason?: string;
   seedingEnabled: boolean;
+  uploadedBytes?: number;
+  uploadBps?: number;
+  connectedPeers?: number;
+  estimatedSeeders?: number;
   infohashV2?: string;
   magnetUri?: string;
   webSeedUrl?: string;
@@ -28,12 +42,15 @@ export interface NativeDesktopSnapshot {
   pointsTotal: number;
   streakDays: number;
   sharedBytesMonth: number;
+  currentUploadBps?: number;
+  totalConnectedPeers?: number;
   sharingEnabled: boolean;
   strength: "gentle" | "balanced" | "helpful";
   stealthMode: boolean;
   panicActive: boolean;
   scanning: boolean;
   models: NativeModelSnapshot[];
+  activeDownloads?: NativeDownloadJob[];
 }
 
 export type NativeDesktopAction =
@@ -42,6 +59,13 @@ export type NativeDesktopAction =
   | { type: "set_strength"; strength: "gentle" | "balanced" | "helpful" }
   | { type: "set_stealth"; enabled: boolean }
   | { type: "set_model_seeding"; id: string; enabled: boolean }
+  | {
+      type: "download";
+      repo_id: string;
+      rev?: string;
+      is_dataset?: boolean;
+      magnet?: string;
+    }
   | { type: "rescan" }
   | { type: "panic" };
 

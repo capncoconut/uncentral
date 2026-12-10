@@ -6,6 +6,7 @@
 //! - Optional, unlinkable GitHub OAuth Device Flow leaderboard linking
 //! - Optional anonymized network-health counters using throwaway ephemeral keys
 
+pub mod nat;
 pub mod p2p;
 pub mod pirateface;
 
@@ -525,6 +526,93 @@ pub async fn start_github_device_flow(
     client_id: &str,
     network_mode: &NetworkMode,
 ) -> Result<GitHubDeviceCode, DiscoveryError> {
+    let client = build_discovery_http_client(network_mode)?;
+    let resp = client
+        .post("https://github.com/login/device/code")
+        .header("Accept", "application/json")
+        .form(&[("client_id", client_id), ("scope", "read:user")])
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<GitHubDeviceCode>()
+        .await?;
+    Ok(resp)
+}
+
+/// Result of one GitHub OAuth Device Flow token poll.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GitHubDevicePollResult {
+    Pending,
+    SlowDown,
+    AccessToken(String),
+    Failed(String),
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubTokenResponse {
+    access_token: Option<String>,
+    error: Option<String>,
+}
+
+/// Polls GitHub's device token endpoint once (no client secret, Stealth `socks5h://` fail-closed).
+pub async fn poll_github_device_token(
+    client_id: &str,
+    device_code: &str,
+    network_mode: &NetworkMode,
+) -> Result<GitHubDevicePollResult, DiscoveryError> {
+    let client = build_discovery_http_client(network_mode)?;
+    let resp = client
+        .post("https://github.com/login/oauth/access_token")
+        .header("Accept", "application/json")
+        .form(&[
+            ("client_id", client_id),
+            ("device_code", device_code),
+            ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+        ])
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<GitHubTokenResponse>()
+        .await?;
+
+    if let Some(tok) = resp.access_token {
+        return Ok(GitHubDevicePollResult::AccessToken(tok));
+    }
+    Ok(match resp.error.as_deref() {
+        Some("authorization_pending") => GitHubDevicePollResult::Pending,
+        Some("slow_down") => GitHubDevicePollResult::SlowDown,
+        Some(other) => GitHubDevicePollResult::Failed(other.to_owned()),
+        None => GitHubDevicePollResult::Failed(String::from("unexpected empty response")),
+    })
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubUserProfile {
+    login: String,
+}
+
+/// Fetches only the public GitHub username (`login`) using the temporary Device Flow access token.
+/// The token is never persisted — only the verified username is optionally bound to the leaderboard entry.
+pub async fn fetch_github_login(
+    access_token: &str,
+    network_mode: &NetworkMode,
+) -> Result<String, DiscoveryError> {
+    let client = build_discovery_http_client(network_mode)?;
+    let profile = client
+        .get("https://api.github.com/user")
+        .header("Accept", "application/vnd.github+json")
+        .bearer_auth(access_token)
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<GitHubUserProfile>()
+        .await?;
+    Ok(profile.login)
+}
+
+fn build_discovery_http_client(
+    network_mode: &NetworkMode,
+) -> Result<reqwest::Client, DiscoveryError> {
     let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .referer(false)
@@ -539,17 +627,99 @@ pub async fn start_github_device_flow(
     {
         builder = builder.no_proxy().proxy(reqwest::Proxy::all(&proxy_url)?);
     }
-    let client = builder.build()?;
-    let resp = client
-        .post("https://github.com/login/device/code")
-        .header("Accept", "application/json")
-        .form(&[("client_id", client_id), ("scope", "read:user")])
-        .send()
-        .await?
-        .error_for_status()?
-        .json::<GitHubDeviceCode>()
-        .await?;
-    Ok(resp)
+    Ok(builder.build()?)
+}
+
+/// Wraps an Ed25519-signed [`uncentral_points::LeaderboardEntry`] inside an ephemeral-key Nostr
+/// NIP-78 (`kind: 30078`) event so anyone can aggregate a tamper-proof decentralized leaderboard.
+pub fn build_leaderboard_nip78_event(
+    entry: &uncentral_points::LeaderboardEntry,
+) -> Result<NostrEvent, DiscoveryError> {
+    if !uncentral_points::verify_leaderboard_entry(entry) {
+        return Err(DiscoveryError::InvalidSignature);
+    }
+    let mut ephemeral = [0u8; 32];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut ephemeral);
+    let content = serde_json::to_string(entry)?;
+    let tags = vec![
+        vec![String::from("d"), String::from("uncentral-leaderboard-v1")],
+        vec![String::from("t"), String::from("uncentral-leaderboard")],
+    ];
+    NostrEvent::sign_new(
+        &ephemeral,
+        entry.published_at_unix,
+        KIND_NIP78_APP_DATA,
+        tags,
+        content,
+    )
+}
+
+/// Verifies both the outer Nostr BIP-340 Schnorr signature and the inner Ed25519 leaderboard
+/// entry signature.
+pub fn parse_leaderboard_nip78_event(
+    ev: &NostrEvent,
+) -> Result<uncentral_points::LeaderboardEntry, DiscoveryError> {
+    if ev.kind != KIND_NIP78_APP_DATA {
+        return Err(DiscoveryError::InvalidSignature);
+    }
+    ev.verify()?;
+    let entry: uncentral_points::LeaderboardEntry = serde_json::from_str(&ev.content)?;
+    if !uncentral_points::verify_leaderboard_entry(&entry) {
+        return Err(DiscoveryError::InvalidSignature);
+    }
+    Ok(entry)
+}
+
+/// Queries a Nostr relay for `kind: 30078` `#t = uncentral-leaderboard` events and returns only
+/// cryptographically verified, deduplicated, ranked leaderboard entries.
+pub async fn fetch_verified_leaderboard_from_relay(
+    relay_url: &str,
+    limit: usize,
+    network_mode: &NetworkMode,
+) -> Result<Vec<uncentral_points::LeaderboardEntry>, DiscoveryError> {
+    let mut ws = connect_relay_ws(relay_url, network_mode).await?;
+    let sub_id = format!("uc-lb-{}", rand::random::<u32>());
+    let req = serde_json::json!([
+        "REQ",
+        sub_id,
+        {
+            "kinds": [KIND_NIP78_APP_DATA],
+            "#t": ["uncentral-leaderboard"],
+            "limit": limit.min(200)
+        }
+    ]);
+    ws.send(Message::Text(req.to_string().into()))
+        .await
+        .map_err(|e| DiscoveryError::Transport(e.to_string()))?;
+
+    let mut raw_entries = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    while tokio::time::Instant::now() < deadline {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(rem, ws.next()).await {
+            Ok(Some(Ok(Message::Text(txt)))) => {
+                if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(&txt) {
+                    match arr.first().and_then(serde_json::Value::as_str) {
+                        Some("EVENT") => {
+                            if let Some(ev_val) = arr.get(2)
+                                && let Ok(ev) = serde_json::from_value::<NostrEvent>(ev_val.clone())
+                                && let Ok(entry) = parse_leaderboard_nip78_event(&ev)
+                            {
+                                raw_entries.push(entry);
+                            }
+                        }
+                        Some("EOSE") => break,
+                        _ => {}
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
+    let _ = ws.close(None).await;
+    Ok(uncentral_points::aggregate_verified_leaderboard(
+        &raw_entries,
+    ))
 }
 
 #[cfg(test)]
@@ -644,5 +814,32 @@ mod tests {
             a.pubkey, b.pubkey,
             "two NIP-94 announcements must never share a linkable static Nostr pubkey"
         );
+    }
+
+    #[test]
+    fn nip78_leaderboard_event_verifies_both_schnorr_and_ed25519() {
+        let id = uncentral_crypto::LocalIdentity::generate();
+        let st = uncentral_points::LocalPointsState {
+            total_points_milli: 320_000,
+            total_bytes_uploaded: 12_000_000_000,
+            month_bytes_uploaded: 4_000_000_000,
+            streak_days: 5,
+            ..Default::default()
+        };
+        let entry = uncentral_points::build_signed_leaderboard_entry(
+            &id,
+            &st,
+            &[],
+            Some(String::from("open-seeder")),
+            1_760_000_000,
+        );
+        let mut ev = build_leaderboard_nip78_event(&entry).unwrap();
+        let parsed = parse_leaderboard_nip78_event(&ev).unwrap();
+        assert_eq!(parsed.github_login.as_deref(), Some("open-seeder"));
+        assert_eq!(parsed.total_points, 320);
+
+        // Tamper inner JSON -> outer Schnorr fails
+        ev.content = ev.content.replace("320", "999999");
+        assert!(parse_leaderboard_nip78_event(&ev).is_err());
     }
 }

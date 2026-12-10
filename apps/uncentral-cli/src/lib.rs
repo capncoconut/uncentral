@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
+use uncentral_agent::hf_mirror::{LocalHfMirror, MirrorConfig};
 use uncentral_agent::install::{
     AgentHarness, InstallOptions, detect_installed_harnesses, install_for_harnesses,
 };
@@ -15,15 +16,27 @@ use uncentral_agent::planner::{
     ProfileParam, ScanSpec, StrengthParam, download_magnet_to_hf_cache,
     download_to_real_hf_cache_for_kind,
 };
+use uncentral_agent::publish::{PublishOptions, publish_local_asset};
 use uncentral_agent::{AGENT_ONBOARDING_PROMPT, CARDS_COMPACT, redact_home_path};
 use uncentral_core::format_bytes_human;
 use uncentral_discovery::pirateface::lookup_pirateface_listing;
+use uncentral_discovery::{
+    GitHubDevicePollResult, build_leaderboard_nip78_event, fetch_github_login,
+    fetch_verified_leaderboard_from_relay, poll_github_device_token, publish_to_relay,
+    start_github_device_flow,
+};
 use uncentral_platform::{
     AppPaths, load_or_create_master_key_with_fallback, verify_self_integrity,
 };
-use uncentral_points::export_retroactive_claim_bundle;
+use uncentral_points::{
+    LocalPointsState, aggregate_verified_leaderboard, build_signed_leaderboard_entry,
+    export_retroactive_claim_bundle,
+};
 use uncentral_storage::EncryptedStore;
-use uncentral_updater::{SignedReleaseEnvelope, UpdateVerifier};
+use uncentral_updater::{
+    DEFAULT_UPDATE_MANIFEST_URL, SignedReleaseEnvelope, UpdateVerifier, check_for_update,
+    current_platform_tag, download_and_verify_artifact,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -203,6 +216,43 @@ enum Commands {
         #[arg(long)]
         peer: Vec<String>,
     },
+    /// Start a local loopback `HF_ENDPOINT` mirror (`http://127.0.0.1:7869`) so transformers, vLLM,
+    /// MLX, and datasets pull from local caches & P2P swarms transparently with zero code changes.
+    Mirror {
+        /// Loopback TCP port to listen on (binds strictly to 127.0.0.1).
+        #[arg(long, default_value_t = 7869)]
+        port: u16,
+        /// Strictly disable Hugging Face fallback (serve only local caches & BitTorrent/Nostr P2P).
+        #[arg(long)]
+        offline_p2p_only: bool,
+    },
+    /// Validate, hash, create a hybrid v1+v2 torrent, and optionally publish a local model or
+    /// pure-data dataset to Nostr NIP-94 without needing Hugging Face at all.
+    Publish {
+        /// Local folder containing model weights or pure-data dataset shards.
+        dir: PathBuf,
+        /// Repository identifier in `org/name` format (e.g. `open/my-corpus`).
+        #[arg(long)]
+        repo_id: String,
+        /// Publish as a verified pure-data dataset (enforces 5-layer anti-malware guard).
+        #[arg(long)]
+        dataset: bool,
+        /// Explicit SPDX license identifier (e.g. `Apache-2.0`, `CC-BY-4.0`, `ODC-By-1.0`).
+        #[arg(long)]
+        license: Option<String>,
+        /// Allow publishing non-permissive/manual-only licensed assets (confirms redistribution rights).
+        #[arg(long)]
+        allow_manual_license: bool,
+        /// Optional path to save the synthesized hybrid `.torrent` file.
+        #[arg(long)]
+        out_torrent: Option<PathBuf>,
+        /// Broadcast an anonymous signed Nostr NIP-94 (`kind: 1063`) event to configured relays.
+        #[arg(long)]
+        broadcast: bool,
+        /// Torrent layout profile (`auto`, `compat`, or `fast`).
+        #[arg(long, value_enum, default_value_t = CliProfile::Auto)]
+        profile: CliProfile,
+    },
     /// Query decentralized Nostr relays for signed NIP-94 (kind 1063) open-weight model listings.
     Catalog {
         /// Optional substring filter against model name or SPDX license.
@@ -264,6 +314,37 @@ enum Commands {
         /// Trusted Ed25519 hex public keys (pass at least 2).
         #[arg(long)]
         pubkey: Vec<String>,
+    },
+    /// Check GitHub Releases (or an IPFS/IPNS mirror) for a 2-of-3 Ed25519 signed release update.
+    CheckUpdate {
+        /// Signed release envelope HTTPS URL (defaults to GitHub Releases latest).
+        #[arg(long, default_value = DEFAULT_UPDATE_MANIFEST_URL)]
+        url: String,
+        /// Trusted Ed25519 maintainer hex public keys (pass at least 2).
+        #[arg(long)]
+        pubkey: Vec<String>,
+        /// Optional path to download and SHA-256 verify the platform artifact if an update exists.
+        #[arg(long)]
+        download_to: Option<PathBuf>,
+    },
+    /// View or opt-in publish to the decentralized, Ed25519-verified Nostr leaderboard (with optional
+    /// GitHub OAuth Device Flow handle linking; anonymous by default, zero tokens).
+    Leaderboard {
+        /// Publish your locally signed contribution summary to configured Nostr relays (`kind: 30078`).
+        #[arg(long)]
+        publish: bool,
+        /// Optional GitHub username to attach when publishing (or use `--link-github` for Device Flow).
+        #[arg(long)]
+        github_login: Option<String>,
+        /// Run optional GitHub OAuth Device Flow to verify your GitHub username before publishing.
+        #[arg(long)]
+        link_github: bool,
+        /// GitHub OAuth App Client ID used when `--link-github` is passed (no client secret needed).
+        #[arg(long)]
+        client_id: Option<String>,
+        /// Maximum ranked leaderboard entries to display.
+        #[arg(long, default_value_t = 25)]
+        limit: usize,
     },
 }
 
@@ -735,6 +816,288 @@ async fn run_async_command(cli: Cli) -> Result<()> {
                     "Release v{} (build {}) verified with >=2 maintainer signatures.",
                     release.version, release.monotonic_build_id
                 );
+            }
+        }
+        Commands::Mirror {
+            port,
+            offline_p2p_only,
+        } => {
+            let mirror = LocalHfMirror::bind(
+                MirrorConfig {
+                    port,
+                    offline_p2p_only,
+                    extra_scan_dirs: Vec::new(),
+                },
+                paths.clone(),
+                master_key.clone(),
+            )
+            .await?;
+            let addr = mirror.local_addr();
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": true,
+                        "hf_endpoint": format!("http://{addr}"),
+                        "offline_p2p_only": offline_p2p_only,
+                    }))?
+                );
+            } else {
+                println!("Uncentral local HF_ENDPOINT mirror listening on http://{addr}");
+                println!("Run any tool with: HF_ENDPOINT=http://{addr}");
+                if offline_p2p_only {
+                    println!("Mode: offline P2P only (zero huggingface.co contact)");
+                }
+            }
+            mirror.serve().await?;
+        }
+        Commands::Publish {
+            dir,
+            repo_id,
+            dataset,
+            license,
+            allow_manual_license,
+            out_torrent,
+            broadcast,
+            profile,
+        } => {
+            let config = store.load_config()?;
+            let explicit_profile = match profile {
+                CliProfile::Auto => None,
+                CliProfile::Compat => Some(uncentral_hasher::TorrentProfile::PirateFaceCompat),
+                CliProfile::Fast => Some(uncentral_hasher::TorrentProfile::UncentralFast),
+            };
+            let receipt = publish_local_asset(
+                &PublishOptions {
+                    dir,
+                    repo_id,
+                    is_dataset: dataset,
+                    license_override: license,
+                    allow_manual_license,
+                    out_torrent,
+                    broadcast_nostr: broadcast,
+                    profile: explicit_profile,
+                },
+                &config,
+            )
+            .await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&receipt)?);
+            } else {
+                println!(
+                    "Published {} '{}' ({}, {} files, {})",
+                    receipt.kind,
+                    receipt.repo_id,
+                    receipt.total_human,
+                    receipt.files,
+                    receipt.license
+                );
+                println!("  Infohash: {}", receipt.infohash_canonical);
+                println!("  Magnet:   {}", receipt.magnet_uri);
+                if let Some(ref tp) = receipt.torrent_path {
+                    println!("  Torrent:  {tp}");
+                }
+                println!("  NIP-94:   {}", receipt.nostr_event_id);
+                if !receipt.relays_published.is_empty() {
+                    println!("  Relays:   {}", receipt.relays_published.join(", "));
+                }
+            }
+        }
+        Commands::CheckUpdate {
+            url,
+            pubkey,
+            download_to,
+        } => {
+            let config = store.load_config()?;
+            let mut trusted = Vec::new();
+            for hex_pk in pubkey {
+                let bytes = hex::decode(hex_pk.trim()).context("invalid hex pubkey")?;
+                let arr: [u8; 32] = bytes
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("pubkey must be 32 bytes"))?;
+                trusted.push(arr);
+            }
+            if trusted.len() < 2 {
+                anyhow::bail!(
+                    "pass at least two --pubkey <64-hex> maintainer keys for 2-of-3 verification"
+                );
+            }
+            let platform = current_platform_tag();
+            let verifier = UpdateVerifier::new(trusted, 2, uncentral_core::MONOTONIC_BUILD_ID);
+            let (manifest, artifact) =
+                check_for_update(&url, &verifier, platform, &config.network_mode).await?;
+            let downloaded = if let Some(ref dest) = download_to {
+                download_and_verify_artifact(&manifest, platform, dest, &config.network_mode)
+                    .await?;
+                Some(redact_home_path(dest))
+            } else {
+                None
+            };
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": true,
+                        "version": manifest.version,
+                        "monotonic_build_id": manifest.monotonic_build_id,
+                        "platform": platform,
+                        "artifact_url": artifact.url,
+                        "sha256_hex": artifact.sha256_hex,
+                        "size_bytes": artifact.size_bytes,
+                        "downloaded_path": downloaded,
+                    }))?
+                );
+            } else {
+                println!(
+                    "Verified signed update v{} (build {}) for {}",
+                    manifest.version, manifest.monotonic_build_id, platform
+                );
+                println!("  URL:    {}", artifact.url);
+                println!("  SHA256: {}", artifact.sha256_hex);
+                if let Some(ref d) = downloaded {
+                    println!("  Saved:  {d} (SHA-256 verified)");
+                }
+            }
+        }
+        Commands::Leaderboard {
+            publish,
+            github_login,
+            link_github,
+            client_id,
+            limit,
+        } => {
+            let config = store.load_config()?;
+            let mut resolved_login = github_login;
+
+            if link_github {
+                let cid = client_id
+                    .or_else(|| std::env::var("UNCENTRAL_GITHUB_CLIENT_ID").ok())
+                    .context(
+                        "pass --client-id <github_oauth_app_client_id> or set UNCENTRAL_GITHUB_CLIENT_ID",
+                    )?;
+                let code = start_github_device_flow(&cid, &config.network_mode).await?;
+                eprintln!(
+                    "Open {} and enter code: {}",
+                    code.verification_uri, code.user_code
+                );
+                let interval = std::time::Duration::from_secs(code.interval.max(5));
+                let deadline = tokio::time::Instant::now()
+                    + std::time::Duration::from_secs(code.expires_in.min(300));
+                let mut token = None;
+                while tokio::time::Instant::now() < deadline {
+                    tokio::time::sleep(interval).await;
+                    match poll_github_device_token(&cid, &code.device_code, &config.network_mode)
+                        .await?
+                    {
+                        GitHubDevicePollResult::Pending => {}
+                        GitHubDevicePollResult::SlowDown => {
+                            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                        }
+                        GitHubDevicePollResult::AccessToken(tok) => {
+                            token = Some(tok);
+                            break;
+                        }
+                        GitHubDevicePollResult::Failed(reason) => {
+                            anyhow::bail!("GitHub Device Flow failed: {reason}");
+                        }
+                    }
+                }
+                let tok = token.context("GitHub Device Flow timed out before authorization")?;
+                let login = fetch_github_login(&tok, &config.network_mode).await?;
+                resolved_login = Some(login);
+            }
+
+            if publish {
+                let points: LocalPointsState = store
+                    .get_encrypted_json("local_points_state")?
+                    .unwrap_or_default();
+                let proofs = store.load_all_signed_proofs()?;
+                let entry = build_signed_leaderboard_entry(
+                    &identity,
+                    &points,
+                    &proofs,
+                    resolved_login.clone(),
+                    chrono::Utc::now().timestamp(),
+                );
+                let ev = build_leaderboard_nip78_event(&entry)?;
+                let mut published_relays = Vec::new();
+                for relay in &config.nostr_relays {
+                    if let uncentral_core::NetworkMode::Stealth(ref cfg) = config.network_mode
+                        && !cfg.is_relay_allowed(relay)
+                    {
+                        continue;
+                    }
+                    if publish_to_relay(relay, &ev, &config.network_mode)
+                        .await
+                        .is_ok()
+                    {
+                        published_relays.push(relay.clone());
+                    }
+                }
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "ok": true,
+                            "published_event_id": ev.id,
+                            "relays": published_relays,
+                            "entry": entry,
+                        }))?
+                    );
+                } else {
+                    println!(
+                        "Published signed leaderboard entry ({} pts, github: {}) to {} relay(s).",
+                        entry.total_points,
+                        entry.github_login.as_deref().unwrap_or("anonymous"),
+                        published_relays.len()
+                    );
+                }
+            } else {
+                let mut all_entries = Vec::new();
+                for relay in &config.nostr_relays {
+                    if let uncentral_core::NetworkMode::Stealth(ref cfg) = config.network_mode
+                        && !cfg.is_relay_allowed(relay)
+                    {
+                        continue;
+                    }
+                    if let Ok(entries) =
+                        fetch_verified_leaderboard_from_relay(relay, limit, &config.network_mode)
+                            .await
+                    {
+                        all_entries.extend(entries);
+                    }
+                }
+                let ranked: Vec<_> = aggregate_verified_leaderboard(&all_entries)
+                    .into_iter()
+                    .take(limit)
+                    .collect();
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "count": ranked.len(),
+                            "entries": ranked,
+                        }))?
+                    );
+                } else if ranked.is_empty() {
+                    println!("No verified leaderboard entries found on configured Nostr relays.");
+                } else {
+                    println!("Verified Uncentral Leaderboard (Ed25519 + Nostr NIP-78):\n");
+                    for (idx, e) in ranked.iter().enumerate() {
+                        let label = e.github_login.as_deref().map_or_else(
+                            || format!("anon:{}", &e.node_pubkey_ed25519_hex[..12]),
+                            |g| format!("@{g}"),
+                        );
+                        println!(
+                            "  {:>2}. {:<20} {:>8} pts · {} total · {}-day streak",
+                            idx + 1,
+                            label,
+                            e.total_points,
+                            format_bytes_human(e.total_bytes_uploaded),
+                            e.streak_days
+                        );
+                    }
+                }
             }
         }
         Commands::Cards | Commands::Agent { .. } => unreachable!(),

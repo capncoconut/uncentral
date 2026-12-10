@@ -96,6 +96,8 @@
   let licenseFilter = $state<string | null>("all");
   let verifiedOnly = $state(false);
   let transferFilter = $state<string | null>("all");
+  let quickInstallTarget = $state("");
+  let quickInstallIsDataset = $state(false);
   let discoveredModels = $state<CatalogModel[]>([]);
   let transferOverrides = $state<TransferItem[] | null>(null);
   let nativeSnapshot = $state<NativeDesktopSnapshot | null>(null);
@@ -132,32 +134,68 @@
     return merged.sort((a, b) => b.createdAt - a.createdAt);
   });
 
-  const nativeTransfers = $derived<TransferItem[]>(
-    (nativeSnapshot?.models ?? []).map((m) => ({
-      id: m.id,
-      name: m.name,
-      repoId: m.repoId ?? m.name,
-      license: m.license,
-      cacheFormat: m.ecosystem,
-      sizeBytes: m.sizeBytes,
-      completedBytes: m.sizeBytes,
-      uploadedBytes: 0,
-      downBytesPerSec: 0,
-      upBytesPerSec: 0,
-      peers: 0,
-      rarityMultiplier: 1.0,
-      verified: m.verified,
-      autoSeedEligible: m.autoSeedEligible,
-      webSeedActive: Boolean(m.webSeedUrl),
-      enabled: m.seedingEnabled && !m.corrupted,
-      state: m.corrupted ? "paused" : m.seedingEnabled ? "seeding" : "paused",
-      note: m.corrupted
-        ? "SHA-256 hash mismatch — seeding disabled for safety"
-        : m.autoSeedEligible
-          ? `${m.license} · ${m.verified ? "Verified SHA-256 · PirateFace-compat" : "Local cache indexed"}`
-          : `${m.license} · Manual-only license (toggle to opt in)`,
-    }))
-  );
+  const nativeTransfers = $derived<TransferItem[]>([
+    ...(nativeSnapshot?.activeDownloads ?? []).map((dl): TransferItem => {
+      const done = dl.status === "completed";
+      const failed = dl.status === "failed";
+      return {
+        id: dl.id,
+        name: dl.isDataset ? `dataset:${dl.repoId}` : dl.repoId,
+        repoId: dl.repoId,
+        license: dl.isDataset ? "Pure-data guard" : "Verifying",
+        cacheFormat: dl.isDataset ? "Hugging Face Dataset" : "Hugging Face",
+        sizeBytes: 100,
+        completedBytes: done ? 100 : failed ? 0 : 42,
+        uploadedBytes: 0,
+        downBytesPerSec: 0,
+        upBytesPerSec: 0,
+        peers: 0,
+        rarityMultiplier: 1.0,
+        verified: done,
+        autoSeedEligible: true,
+        webSeedActive: dl.source !== "p2p-magnet" && dl.source !== "p2p-swarm",
+        enabled: !failed,
+        state: done ? "seeding" : failed ? "paused" : "downloading",
+        justFinished: done,
+        quarantined: failed,
+        quarantineReason: failed ? dl.message : undefined,
+        isDataset: dl.isDataset,
+        note: `${dl.source} · ${dl.message}`,
+      };
+    }),
+    ...(nativeSnapshot?.models ?? []).map((m): TransferItem => {
+      const isDataset = m.ecosystem === "Hugging Face Dataset";
+      const estSeeders = Math.max(1, m.estimatedSeeders ?? 1);
+      const rarity = Math.min(8.0, 1.0 + 7.0 / Math.pow(estSeeders, 0.75));
+      return {
+        id: m.id,
+        name: m.name,
+        repoId: m.repoId ?? m.name,
+        license: m.license,
+        cacheFormat: m.ecosystem,
+        sizeBytes: m.sizeBytes,
+        completedBytes: m.sizeBytes,
+        uploadedBytes: m.uploadedBytes ?? 0,
+        downBytesPerSec: 0,
+        upBytesPerSec: m.uploadBps ?? 0,
+        peers: m.connectedPeers ?? 0,
+        rarityMultiplier: Number(rarity.toFixed(1)),
+        verified: m.verified,
+        autoSeedEligible: m.autoSeedEligible,
+        webSeedActive: Boolean(m.webSeedUrl),
+        enabled: m.seedingEnabled && !m.corrupted,
+        state: m.corrupted ? "paused" : m.seedingEnabled ? "seeding" : "paused",
+        quarantined: m.corrupted,
+        quarantineReason: m.quarantineReason,
+        isDataset,
+        note: m.corrupted
+          ? `Quarantined — ${m.quarantineReason ?? "integrity or safety check failed"}`
+          : m.autoSeedEligible
+            ? `${m.license} · ${m.verified ? "Verified SHA-256 · PirateFace-compat" : "Local cache indexed"}`
+            : `${m.license} · Manual-only license (toggle to opt in)`,
+      };
+    }),
+  ]);
 
   const transfers = $derived(
     nativeMode ? nativeTransfers : (transferOverrides ?? initialTransfers)
@@ -233,6 +271,8 @@
     effectiveTransfers.filter((item) => {
       if (transferFilter === "active") return item.effectiveState !== "paused";
       if (transferFilter === "seeding") return item.effectiveState === "seeding";
+      if (transferFilter === "datasets")
+        return item.isDataset || item.cacheFormat === "Hugging Face Dataset";
       if (transferFilter === "paused") return item.effectiveState === "paused";
       return true;
     })
@@ -247,7 +287,9 @@
   );
 
   const totalUpBps = $derived(
-    effectiveTransfers.reduce((sum, item) => sum + item.upBytesPerSec, 0)
+    nativeMode && nativeSnapshot?.currentUploadBps !== undefined
+      ? nativeSnapshot.currentUploadBps
+      : effectiveTransfers.reduce((sum, item) => sum + item.upBytesPerSec, 0)
   );
 
   const totalSharedBytes = $derived(
@@ -257,7 +299,9 @@
   );
 
   const totalPeers = $derived(
-    effectiveTransfers.reduce((sum, item) => sum + item.peers, 0)
+    nativeMode && nativeSnapshot?.totalConnectedPeers !== undefined
+      ? nativeSnapshot.totalConnectedPeers
+      : effectiveTransfers.reduce((sum, item) => sum + item.peers, 0)
   );
 
   const rarityPoints = $derived(
@@ -353,6 +397,39 @@
     if (nativeMode) {
       postNativeAction({ type: "set_stealth", enabled: next });
     }
+  }
+
+  function startCatalogInstall(model: CatalogModel) {
+    const isDataset = model.name.startsWith("dataset:");
+    const repoId = (model.repoId ?? model.name).replace(/^dataset:/, "");
+    postNativeAction({
+      type: "download",
+      repo_id: repoId,
+      rev: model.revision ?? "main",
+      is_dataset: isDataset,
+      magnet: model.magnetUri || undefined,
+    });
+    activeTab = "transfers";
+  }
+
+  function submitQuickInstall(event: SubmitEvent) {
+    event.preventDefault();
+    const raw = quickInstallTarget.trim();
+    if (!raw) return;
+    const isMagnet = raw.startsWith("magnet:?");
+    let repoId = raw;
+    if (isMagnet) {
+      const dn = new URLSearchParams(raw.slice("magnet:?".length)).get("dn");
+      repoId = dn && dn.includes("/") ? dn : `p2p/${dn ? dn.replace(/[^a-zA-Z0-9._-]/g, "-") : "magnet-asset"}`;
+    }
+    postNativeAction({
+      type: "download",
+      repo_id: repoId,
+      rev: "main",
+      is_dataset: quickInstallIsDataset,
+      magnet: isMagnet ? raw : undefined,
+    });
+    quickInstallTarget = "";
   }
 
   function toggleTransfer(id: string, enabled: boolean) {
@@ -683,17 +760,24 @@
               </div>
 
               <div class="card-actions">
-                <Button data-variant="solid">
-                  {#snippet render({ props })}
-                    <a
-                      {...props}
-                      href={`uncentral://download?magnet=${encodeURIComponent(model.magnetUri)}`}
-                    >
-                      <Icon name="download" size={16} tone="current" motion="download" />
-                      <span>Open in Uncentral</span>
-                    </a>
-                  {/snippet}
-                </Button>
+                {#if nativeMode}
+                  <Button data-variant="solid" onclick={() => startCatalogInstall(model)}>
+                    <Icon name="download" size={16} tone="current" motion="download" />
+                    <span>Install locally</span>
+                  </Button>
+                {:else}
+                  <Button data-variant="solid">
+                    {#snippet render({ props })}
+                      <a
+                        {...props}
+                        href={`uncentral://download?magnet=${encodeURIComponent(model.magnetUri)}`}
+                      >
+                        <Icon name="download" size={16} tone="current" motion="download" />
+                        <span>Open in Uncentral</span>
+                      </a>
+                    {/snippet}
+                  </Button>
+                {/if}
 
                 <Button onclick={() => copyMagnet(model)}>
                   <CopyIconMorph copied={copiedId === model.id} size={16} />
@@ -831,10 +915,33 @@
               <SegmentedControlItem value="all">All</SegmentedControlItem>
               <SegmentedControlItem value="active">Active</SegmentedControlItem>
               <SegmentedControlItem value="seeding">Seeding</SegmentedControlItem>
+              <SegmentedControlItem value="datasets">Datasets</SegmentedControlItem>
               <SegmentedControlItem value="paused">Paused</SegmentedControlItem>
             </SegmentedControl>
           </div>
         </div>
+
+        {#if nativeMode}
+          <form class="quick-install-bar" onsubmit={submitQuickInstall}>
+            <Field>
+              <FieldLabel>Install model or dataset (HF repo or magnet URI)</FieldLabel>
+              <Input
+                bind:value={quickInstallTarget}
+                placeholder="org/repo or magnet:?xt=urn:btih:…"
+              />
+            </Field>
+            <label class="switch-label" data-slot="label">
+              <span>Dataset</span>
+              <Switch aria-label="Install as pure-data dataset" bind:checked={quickInstallIsDataset}>
+                <SwitchThumb />
+              </Switch>
+            </label>
+            <Button type="submit" data-variant="solid">
+              <Icon name="download" size={16} tone="current" motion="download" />
+              <span>Download</span>
+            </Button>
+          </form>
+        {/if}
 
         {#if filteredTransfers.length === 0}
           <div class="empty-state">
@@ -875,14 +982,22 @@
 
                   <div class="transfer-right">
                     <div class="transfer-badges">
-                      <span class="pill">{item.cacheFormat}</span>
-                      {#if item.justFinished}
+                      <span
+                        class="pill"
+                        class:dataset-pill={item.isDataset || item.cacheFormat === "Hugging Face Dataset"}
+                      >
+                        {item.cacheFormat}
+                      </span>
+                      {#if item.quarantined}
+                        <span class="pill quarantined-badge">Quarantined</span>
+                      {/if}
+                      {#if item.justFinished && !item.quarantined}
                         <span class="pill finished-badge">Finished · Seeding</span>
                       {/if}
                       {#if item.rarityMultiplier >= 2 && item.effectiveState === "seeding"}
                         <span class="pill rare">Rare {item.rarityMultiplier.toFixed(1)}×</span>
                       {/if}
-                      {#if item.verified}
+                      {#if item.verified && !item.quarantined}
                         <span class="pill verified">
                           <Icon name="verified-shield" size={16} tone="green" />
                           <span>Verified</span>
@@ -892,8 +1007,8 @@
 
                     <Switch
                       aria-label={`Seed ${item.name}`}
-                      checked={item.enabled && nodeRunning}
-                      disabled={!nodeRunning}
+                      checked={item.enabled && nodeRunning && !item.quarantined}
+                      disabled={!nodeRunning || Boolean(item.quarantined)}
                       onCheckedChange={(checked) => toggleTransfer(item.id, checked)}
                     >
                       <SwitchThumb />
@@ -1504,6 +1619,33 @@
     border-color: color-mix(in srgb, var(--accent-rose) 42%, transparent);
     background: color-mix(in srgb, var(--accent-rose) 11%, transparent);
     color: var(--accent-rose);
+  }
+
+  .pill.dataset-pill {
+    border-color: color-mix(in srgb, var(--accent-blue) 42%, transparent);
+    background: color-mix(in srgb, var(--accent-blue) 11%, transparent);
+    color: var(--accent-blue);
+  }
+
+  .pill.quarantined-badge {
+    border-color: color-mix(in srgb, var(--accent-rose) 55%, transparent);
+    background: color-mix(in srgb, var(--accent-rose) 14%, transparent);
+    color: var(--accent-rose);
+  }
+
+  .quick-install-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: 0.75rem;
+    padding: 0.75rem 0.9rem;
+    border: 1px solid var(--grey-5);
+    border-radius: 10px;
+    background: var(--grey-2);
+  }
+
+  .quick-install-bar > :global([data-slot="field"]) {
+    flex: 1 1 260px;
   }
 
   .card-meta .pill:not([data-auto]):not(.verified) {

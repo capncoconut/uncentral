@@ -7,10 +7,11 @@
 //! - **BEP-3 Peer Wire Leecher** with pipelined 16 KiB block requests, per-piece cryptographic
 //!   verification, BEP-47 `.pad/` filtering, non-executable `0o644` writes, and Stealth SOCKS5 routing.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::SeekFrom;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rand::RngCore;
@@ -19,6 +20,7 @@ use sha2::Sha256;
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
+use tokio::task::JoinSet;
 use tokio_socks::tcp::Socks5Stream;
 use tracing::debug;
 use uncentral_core::{HybridInfoHash, NetworkMode};
@@ -33,6 +35,9 @@ const MAX_METADATA_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PIECE_LENGTH_BYTES: u64 = 64 * 1024 * 1024;
 const BLOCK_SIZE: usize = 16 * 1024;
 const MAX_WIRE_MESSAGE_BYTES: usize = 256 * 1024;
+const MAX_CONCURRENT_PEERS: usize = 8;
+const LOCAL_UT_METADATA_ID: u8 = 1;
+const LOCAL_UT_PEX_ID: u8 = 2;
 const PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
 const PEER_IO_TIMEOUT: Duration = Duration::from_secs(20);
 const LSD_MULTICAST_V4: Ipv4Addr = Ipv4Addr::new(239, 192, 152, 143);
@@ -59,6 +64,8 @@ pub enum P2pError {
     SafetyRejected(String),
     #[error("piece {piece} failed cryptographic verification")]
     PieceHashMismatch { piece: u32 },
+    #[error("file '{file}' failed BEP-52 SHA-256 Merkle root verification")]
+    Bep52RootMismatch { file: String },
     #[error("incomplete swarm download: {completed}/{total} pieces verified")]
     IncompleteDownload { completed: usize, total: usize },
     #[error("io error: {0}")]
@@ -72,6 +79,8 @@ pub struct TorrentFileEntry {
     pub offset: u64,
     pub length: u64,
     pub is_padding: bool,
+    /// Optional BEP-52 SHA-256 Merkle `pieces root` parsed from `info["file tree"]`.
+    pub pieces_root: Option<[u8; 32]>,
 }
 
 /// Cryptographically verified torrent `info` metadata obtained via BEP-9 `ut_metadata` or `.torrent`.
@@ -148,6 +157,15 @@ impl PeerMetadata {
             })
             .collect();
 
+        // Parse optional BEP-52 `file tree` (`pieces root` per relative path) for SHA-256 verification
+        let mut bep52_roots: BTreeMap<String, [u8; 32]> = BTreeMap::new();
+        if let Some(tree) = dict
+            .get(b"file tree".as_slice())
+            .and_then(BencodeValue::as_dict)
+        {
+            collect_bep52_file_tree_roots(tree, "", &mut bep52_roots);
+        }
+
         let mut files = Vec::new();
         let mut cursor = 0u64;
 
@@ -185,11 +203,17 @@ impl PeerMetadata {
                     .and_then(BencodeValue::as_bytes)
                     .is_some_and(|a| a.contains(&b'p'));
                 let is_padding = has_pad_attr || rel_path.starts_with(".pad/");
+                let pieces_root = if is_padding {
+                    None
+                } else {
+                    bep52_roots.get(&rel_path).copied()
+                };
                 files.push(TorrentFileEntry {
                     relative_path: rel_path,
                     offset: cursor,
                     length: len,
                     is_padding,
+                    pieces_root,
                 });
                 cursor = cursor.saturating_add(len);
             }
@@ -199,11 +223,13 @@ impl PeerMetadata {
             .filter(|&n| n >= 0)
         {
             let len = single_len as u64;
+            let pieces_root = bep52_roots.get(&name).copied();
             files.push(TorrentFileEntry {
                 relative_path: name.clone(),
                 offset: 0,
                 length: len,
                 is_padding: false,
+                pieces_root,
             });
             cursor = len;
         } else {
@@ -369,6 +395,96 @@ pub async fn discover_peers_dht(
     }
 
     found_peers.into_iter().collect()
+}
+
+/// Announces our TCP listening port for `infohash` to Mainline DHT (BEP-5 `get_peers` -> `announce_peer`),
+/// returning the number of DHT nodes to which an `announce_peer` packet was sent.
+/// Strictly disabled (returns `0`, opens ZERO UDP sockets) in Stealth mode.
+pub async fn announce_peer_dht(
+    infohash: HybridInfoHash,
+    listen_port: u16,
+    network_mode: &NetworkMode,
+    timeout: Duration,
+) -> usize {
+    if network_mode.is_stealth() || listen_port == 0 {
+        return 0;
+    }
+    let Some(wire_ih) = wire_infohash_bytes(infohash) else {
+        return 0;
+    };
+    let Ok(sock) = UdpSocket::bind("0.0.0.0:0").await else {
+        return 0;
+    };
+
+    let mut my_node_id = [0u8; 20];
+    rand::rngs::OsRng.fill_bytes(&mut my_node_id);
+
+    let mut visited: BTreeSet<SocketAddr> = BTreeSet::new();
+    let mut frontier: Vec<SocketAddr> = Vec::new();
+    let mut tokens: Vec<(SocketAddr, Vec<u8>)> = Vec::new();
+
+    for router in DHT_BOOTSTRAP_NODES {
+        if let Ok(addrs) = tokio::net::lookup_host(*router).await {
+            for a in addrs {
+                if a.is_ipv4() && visited.insert(a) {
+                    frontier.push(a);
+                }
+            }
+        }
+    }
+
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut rounds = 0usize;
+    let mut buf = vec![0u8; 4096];
+
+    while !frontier.is_empty() && rounds < 2 && tokio::time::Instant::now() < deadline {
+        rounds += 1;
+        let batch: Vec<SocketAddr> = frontier.drain(..frontier.len().min(12)).collect();
+        for (idx, addr) in batch.iter().enumerate() {
+            let tx = [b'a', (idx & 0xFF) as u8];
+            let query = encode_dht_get_peers(&tx, &my_node_id, &wire_ih);
+            let _ = sock.send_to(&query, addr).await;
+        }
+
+        let round_end = (tokio::time::Instant::now() + Duration::from_millis(900)).min(deadline);
+        while tokio::time::Instant::now() < round_end {
+            let rem = round_end.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(rem, sock.recv_from(&mut buf)).await {
+                Ok(Ok((n, from))) => {
+                    let (_peers, nodes, token_opt) =
+                        parse_dht_get_peers_response_with_token(&buf[..n]);
+                    if let Some(tok) = token_opt
+                        && tokens.len() < 12
+                        && !tokens.iter().any(|(a, _)| *a == from)
+                    {
+                        tokens.push((from, tok));
+                    }
+                    for node in nodes {
+                        if visited.len() < 36 && visited.insert(node) {
+                            frontier.push(node);
+                        }
+                    }
+                    if tokens.len() >= 8 {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        if tokens.len() >= 8 {
+            break;
+        }
+    }
+
+    let mut announced = 0usize;
+    for (idx, (node_addr, token)) in tokens.iter().take(8).enumerate() {
+        let tx = [b'p', (idx & 0xFF) as u8];
+        let pkt = encode_dht_announce_peer(&tx, &my_node_id, &wire_ih, listen_port, token);
+        if sock.send_to(&pkt, node_addr).await.is_ok() {
+            announced += 1;
+        }
+    }
+    announced
 }
 
 /// Listens briefly on the LAN BEP-14 LSD multicast group (`239.192.152.143:6771`) for local peers
@@ -596,12 +712,11 @@ pub async fn download_from_peers(
         .ok_or_else(|| P2pError::MetadataFailed(String::from("missing infohash bytes")))?;
 
     let piece_count = metadata.v1_piece_hashes.len();
-    let mut verified_flags: Vec<bool> = vec![false; piece_count];
-    let mut peers_used = 0usize;
+    let metadata = Arc::new(metadata);
 
     // 3. Prepare non-padding staging file targets (bounded O(piece_length) RAM for multi-GB models!)
     tokio::fs::create_dir_all(staging_dir).await?;
-    let mut staged_targets: Vec<(usize, PathBuf)> = Vec::new();
+    let mut staged_targets_vec: Vec<(usize, PathBuf)> = Vec::new();
     for (idx, entry) in metadata.files.iter().enumerate() {
         if entry.is_padding {
             continue;
@@ -618,33 +733,75 @@ pub async fn download_from_peers(
             .open(&out_path)
             .await?;
         file.set_len(entry.length).await?;
-        staged_targets.push((idx, out_path));
+        staged_targets_vec.push((idx, out_path));
     }
+    let staged_targets = Arc::new(staged_targets_vec);
 
-    // 4. Stream & SHA-1-verify every piece across discovered swarm peers straight into staging files
-    for &peer in candidate_peers.iter().take(16) {
-        if verified_flags.iter().all(|&v| v) {
+    // 4. Concurrent multi-peer parallel piece swarming (`JoinSet` up to 8 concurrent peers)
+    //    with work-stealing retry and live BEP-11 PEX peer discovery.
+    let coord = Arc::new(Mutex::new(SwarmCoordinator::new(
+        piece_count,
+        &candidate_peers,
+    )));
+    let mut workers: JoinSet<usize> = JoinSet::new();
+    let mut peers_used = 0usize;
+
+    loop {
+        // Fill worker slots up to MAX_CONCURRENT_PEERS while pieces remain
+        loop {
+            let next_peer = {
+                let mut c = coord
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if c.all_verified() || workers.len() >= MAX_CONCURRENT_PEERS {
+                    None
+                } else {
+                    c.pop_next_peer()
+                }
+            };
+            let Some(peer) = next_peer else {
+                break;
+            };
+            let meta_c = Arc::clone(&metadata);
+            let targets_c = Arc::clone(&staged_targets);
+            let coord_c = Arc::clone(&coord);
+            let mode_c = network_mode.clone();
+            workers.spawn(async move {
+                match download_pieces_worker(peer, wire_ih, meta_c, targets_c, coord_c, mode_c)
+                    .await
+                {
+                    Ok(got) => got,
+                    Err(err) => {
+                        debug!(%peer, error = %err, "parallel peer worker ended");
+                        0
+                    }
+                }
+            });
+        }
+
+        if workers.is_empty() {
             break;
         }
-        match download_missing_pieces_from_peer(
-            peer,
-            &wire_ih,
-            &metadata,
-            &staged_targets,
-            &mut verified_flags,
-            network_mode,
-        )
-        .await
+        if let Some(res) = workers.join_next().await
+            && let Ok(got) = res
+            && got > 0
         {
-            Ok(got) if got > 0 => peers_used += 1,
-            Ok(_) => {}
-            Err(err) => {
-                debug!(%peer, error = %err, "peer wire download session failed");
-            }
+            peers_used += 1;
+        }
+        let done = coord
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .all_verified();
+        if done {
+            workers.abort_all();
+            break;
         }
     }
 
-    let completed = verified_flags.iter().filter(|&&v| v).count();
+    let completed = coord
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .verified_count();
     if completed != piece_count {
         let _ = std::fs::remove_dir_all(staging_dir);
         return Err(P2pError::IncompleteDownload {
@@ -653,19 +810,35 @@ pub async fn download_from_peers(
         });
     }
 
-    // 5. Enforce non-executable `0o644` permissions, validate datasets on disk, and compute SHA-256
+    // 5. Enforce non-executable `0o644` permissions, BEP-52 Merkle root check, dataset guard, and SHA-256
     let mut downloaded_files = Vec::with_capacity(staged_targets.len());
-    for (file_idx, out_path) in staged_targets {
-        let entry = &metadata.files[file_idx];
+    for (file_idx, out_path) in staged_targets.iter() {
+        let entry = &metadata.files[*file_idx];
 
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&out_path, std::fs::Permissions::from_mode(0o644));
+            let _ = std::fs::set_permissions(out_path, std::fs::Permissions::from_mode(0o644));
+        }
+
+        if let Some(expected_root) = entry.pieces_root {
+            let ok = verify_bep52_merkle_root(
+                out_path,
+                entry.length,
+                metadata.piece_length,
+                &expected_root,
+            )
+            .await?;
+            if !ok {
+                let _ = std::fs::remove_dir_all(staging_dir);
+                return Err(P2pError::Bep52RootMismatch {
+                    file: entry.relative_path.clone(),
+                });
+            }
         }
 
         if is_dataset
-            && let Err(reason) = validate_dataset_file_on_disk(&entry.relative_path, &out_path)
+            && let Err(reason) = validate_dataset_file_on_disk(&entry.relative_path, out_path)
         {
             let _ = std::fs::remove_dir_all(staging_dir);
             return Err(P2pError::SafetyRejected(format!(
@@ -674,10 +847,10 @@ pub async fn download_from_peers(
             )));
         }
 
-        let sha256_hex = hash_file_sha256_streaming(&out_path).await?;
+        let sha256_hex = hash_file_sha256_streaming(out_path).await?;
         downloaded_files.push(DownloadedSwarmFile {
             relative_path: entry.relative_path.clone(),
-            staged_path: out_path,
+            staged_path: out_path.clone(),
             size_bytes: entry.length,
             sha256_hex,
         });
@@ -690,6 +863,84 @@ pub async fn download_from_peers(
         file_size_signature_hex: hex::encode(metadata.file_size_signature()),
         peers_used,
     })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PieceState {
+    Missing,
+    InFlight,
+    Verified,
+}
+
+struct SwarmCoordinator {
+    pieces: Vec<PieceState>,
+    peer_queue: VecDeque<SocketAddr>,
+    seen_peers: BTreeSet<SocketAddr>,
+}
+
+impl SwarmCoordinator {
+    fn new(piece_count: usize, initial_peers: &[SocketAddr]) -> Self {
+        let mut peer_queue = VecDeque::new();
+        let mut seen_peers = BTreeSet::new();
+        for &p in initial_peers.iter().take(64) {
+            if seen_peers.insert(p) {
+                peer_queue.push_back(p);
+            }
+        }
+        Self {
+            pieces: vec![PieceState::Missing; piece_count],
+            peer_queue,
+            seen_peers,
+        }
+    }
+
+    fn all_verified(&self) -> bool {
+        self.pieces.iter().all(|&s| s == PieceState::Verified)
+    }
+
+    fn verified_count(&self) -> usize {
+        self.pieces
+            .iter()
+            .filter(|&&s| s == PieceState::Verified)
+            .count()
+    }
+
+    fn pop_next_peer(&mut self) -> Option<SocketAddr> {
+        self.peer_queue.pop_front()
+    }
+
+    fn push_pex_peers(&mut self, peers: &[SocketAddr]) {
+        for &p in peers {
+            if self.seen_peers.len() < 128 && self.seen_peers.insert(p) {
+                self.peer_queue.push_back(p);
+            }
+        }
+    }
+
+    fn claim_piece(&mut self, peer_has: &[bool]) -> Option<usize> {
+        let has_any_bitfield = peer_has.iter().any(|&h| h);
+        for (idx, state) in self.pieces.iter_mut().enumerate() {
+            if *state == PieceState::Missing && (!has_any_bitfield || peer_has[idx]) {
+                *state = PieceState::InFlight;
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    fn mark_verified(&mut self, piece_idx: usize) {
+        if let Some(s) = self.pieces.get_mut(piece_idx) {
+            *s = PieceState::Verified;
+        }
+    }
+
+    fn release_piece(&mut self, piece_idx: usize) {
+        if let Some(s) = self.pieces.get_mut(piece_idx)
+            && *s == PieceState::InFlight
+        {
+            *s = PieceState::Missing;
+        }
+    }
 }
 
 async fn write_verified_piece_to_staging(
@@ -738,17 +989,166 @@ async fn hash_file_sha256_streaming(path: &Path) -> Result<String, P2pError> {
     Ok(hex::encode(sha.finalize()))
 }
 
-async fn download_missing_pieces_from_peer(
+/// Computes the BEP-52 SHA-256 binary Merkle root of `path` using streaming 16 KiB blocks and
+/// compares it against `expected_root` in constant time.
+pub async fn verify_bep52_merkle_root(
+    path: &Path,
+    file_size: u64,
+    piece_length: u64,
+    expected_root: &[u8; 32],
+) -> Result<bool, P2pError> {
+    if file_size == 0 {
+        return Ok(*expected_root == [0u8; 32]);
+    }
+    let mut f = tokio::fs::File::open(path).await?;
+    let blocks_per_piece = ((piece_length as usize) / BLOCK_SIZE).max(1);
+    let mut piece_roots: Vec<[u8; 32]> = Vec::new();
+    let mut block_buf = vec![0u8; BLOCK_SIZE];
+    let mut remaining = file_size;
+
+    while remaining > 0 {
+        let piece_target = remaining.min(piece_length);
+        let mut piece_left = piece_target;
+        let mut block_hashes: Vec<[u8; 32]> = Vec::with_capacity(blocks_per_piece);
+        while piece_left > 0 {
+            let want = piece_left.min(BLOCK_SIZE as u64) as usize;
+            let mut got = 0usize;
+            while got < want {
+                let n = f.read(&mut block_buf[got..want]).await?;
+                if n == 0 {
+                    break;
+                }
+                got += n;
+            }
+            if got == 0 {
+                break;
+            }
+            block_hashes.push(Sha256::digest(&block_buf[..got]).into());
+            piece_left -= got as u64;
+        }
+        let target_leaves = if file_size <= piece_length {
+            block_hashes.len().next_power_of_two()
+        } else {
+            blocks_per_piece
+        };
+        piece_roots.push(bep52_merkle_root_with_pad(
+            &block_hashes,
+            target_leaves,
+            [0u8; 32],
+        ));
+        remaining -= piece_target;
+    }
+
+    let computed = if file_size > piece_length {
+        let pad = bep52_zero_subtree_root(blocks_per_piece);
+        bep52_merkle_root_with_pad(&piece_roots, piece_roots.len().next_power_of_two(), pad)
+    } else {
+        piece_roots.first().copied().unwrap_or([0u8; 32])
+    };
+    Ok(computed == *expected_root)
+}
+
+fn bep52_zero_subtree_root(width: usize) -> [u8; 32] {
+    let mut cur = [0u8; 32];
+    let mut n = width.next_power_of_two();
+    while n > 1 {
+        let mut h = Sha256::new();
+        h.update(cur);
+        h.update(cur);
+        cur = h.finalize().into();
+        n /= 2;
+    }
+    cur
+}
+
+fn bep52_merkle_root_with_pad(
+    leaves: &[[u8; 32]],
+    target_leaves: usize,
+    pad: [u8; 32],
+) -> [u8; 32] {
+    if leaves.is_empty() {
+        return [0u8; 32];
+    }
+    let width = target_leaves.max(leaves.len()).next_power_of_two();
+    let mut level = Vec::with_capacity(width);
+    level.extend_from_slice(leaves);
+    level.resize(width, pad);
+    while level.len() > 1 {
+        let mut next = Vec::with_capacity(level.len() / 2);
+        for pair in level.chunks_exact(2) {
+            let mut h = Sha256::new();
+            h.update(pair[0]);
+            h.update(pair[1]);
+            next.push(h.finalize().into());
+        }
+        level = next;
+    }
+    level[0]
+}
+
+fn collect_bep52_file_tree_roots(
+    node: &BTreeMap<Vec<u8>, BencodeValue>,
+    prefix: &str,
+    out: &mut BTreeMap<String, [u8; 32]>,
+) {
+    for (key, val) in node {
+        let Some(dict) = val.as_dict() else {
+            continue;
+        };
+        if key.is_empty() {
+            if let Some(root_bytes) = dict
+                .get(b"pieces root".as_slice())
+                .and_then(BencodeValue::as_bytes)
+                && root_bytes.len() == 32
+                && !prefix.is_empty()
+            {
+                let mut arr = [0u8; 32];
+                arr.copy_from_slice(root_bytes);
+                out.insert(prefix.to_owned(), arr);
+            }
+            continue;
+        }
+        let Ok(seg) = std::str::from_utf8(key) else {
+            continue;
+        };
+        let next_prefix = if prefix.is_empty() {
+            seg.to_owned()
+        } else {
+            format!("{prefix}/{seg}")
+        };
+        collect_bep52_file_tree_roots(dict, &next_prefix, out);
+    }
+}
+
+async fn download_pieces_worker(
     peer: SocketAddr,
-    wire_ih: &[u8; 20],
-    meta: &PeerMetadata,
-    staged_targets: &[(usize, PathBuf)],
-    verified_flags: &mut [bool],
-    network_mode: &NetworkMode,
+    wire_ih: [u8; 20],
+    meta: Arc<PeerMetadata>,
+    staged_targets: Arc<Vec<(usize, PathBuf)>>,
+    coord: Arc<Mutex<SwarmCoordinator>>,
+    network_mode: NetworkMode,
 ) -> Result<usize, P2pError> {
-    let mut stream = connect_peer_tcp(peer, network_mode).await?;
-    send_bt_handshake(&mut stream, wire_ih).await?;
-    let _reserved = read_bt_handshake(&mut stream, wire_ih).await?;
+    let mut stream = connect_peer_tcp(peer, &network_mode).await?;
+    send_bt_handshake(&mut stream, &wire_ih).await?;
+    let reserved = read_bt_handshake(&mut stream, &wire_ih).await?;
+
+    // Advertise BEP-10 extension support (`ut_metadata` + BEP-11 `ut_pex`) if peer supports BEP-10
+    if (reserved[5] & 0x10) != 0 {
+        let mut m = BTreeMap::new();
+        m.insert(
+            b"ut_metadata".to_vec(),
+            BencodeValue::Int(i64::from(LOCAL_UT_METADATA_ID)),
+        );
+        if !network_mode.is_stealth() {
+            m.insert(
+                b"ut_pex".to_vec(),
+                BencodeValue::Int(i64::from(LOCAL_UT_PEX_ID)),
+            );
+        }
+        let mut hs = BTreeMap::new();
+        hs.insert(b"m".to_vec(), BencodeValue::Dict(m));
+        let _ = send_ext_message(&mut stream, 0, &BencodeValue::Dict(hs).encode()).await;
+    }
 
     let piece_count = meta.v1_piece_hashes.len();
     let mut peer_has = vec![false; piece_count];
@@ -761,14 +1161,20 @@ async fn download_missing_pieces_from_peer(
             std::io::Error::new(std::io::ErrorKind::TimedOut, "interested write timeout")
         })??;
 
-    // Drain initial Bitfield / Have / Extended / Unchoke frames before requesting
+    // Drain initial Bitfield / Have / Extended / PEX / Unchoke frames before requesting
     let mut handshake_frames = 0usize;
     while !peer_unchoked && handshake_frames < 24 {
         handshake_frames += 1;
         let Some(msg) = read_wire_message(&mut stream).await? else {
             continue;
         };
-        apply_peer_state_frame(&msg, &mut peer_has, &mut peer_unchoked);
+        apply_peer_state_frame(
+            &msg,
+            &mut peer_has,
+            &mut peer_unchoked,
+            &coord,
+            network_mode.is_stealth(),
+        );
     }
 
     if !peer_unchoked {
@@ -776,19 +1182,22 @@ async fn download_missing_pieces_from_peer(
     }
 
     let mut fetched_from_peer = 0usize;
-    for piece_idx in 0..piece_count {
-        if verified_flags[piece_idx] {
-            continue;
-        }
-        // If peer advertised a bitfield/have list and lacks this piece, skip it
-        if peer_has.iter().any(|&h| h) && !peer_has[piece_idx] {
-            continue;
-        }
+    loop {
+        let claimed = {
+            let mut c = coord
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            c.claim_piece(&peer_has)
+        };
+        let Some(piece_idx) = claimed else {
+            break;
+        };
 
         let piece_start = (piece_idx as u64) * meta.piece_length;
         let expected_len = (meta.total_length - piece_start).min(meta.piece_length) as usize;
         let mut piece_buf = vec![0u8; expected_len];
         let mut offset = 0usize;
+        let mut piece_ok = true;
 
         // Pipeline up to 8 blocks at a time for fast LAN / WAN throughput
         while offset < expected_len {
@@ -802,18 +1211,27 @@ async fn download_missing_pieces_from_peer(
                 frame[5..9].copy_from_slice(&(piece_idx as u32).to_be_bytes());
                 frame[9..13].copy_from_slice(&(batch_off as u32).to_be_bytes());
                 frame[13..17].copy_from_slice(&(req_len as u32).to_be_bytes());
-                tokio::time::timeout(PEER_IO_TIMEOUT, stream.write_all(&frame))
+                if tokio::time::timeout(PEER_IO_TIMEOUT, stream.write_all(&frame))
                     .await
-                    .map_err(|_| {
-                        std::io::Error::new(std::io::ErrorKind::TimedOut, "request write timeout")
-                    })??;
+                    .is_err()
+                {
+                    piece_ok = false;
+                    break;
+                }
                 batch_blocks.push((batch_off, req_len));
                 batch_off += req_len;
+            }
+            if !piece_ok {
+                break;
             }
 
             let mut received_blocks = 0usize;
             while received_blocks < batch_blocks.len() {
-                let Some(msg) = read_wire_message(&mut stream).await? else {
+                let Ok(msg_opt) = read_wire_message(&mut stream).await else {
+                    piece_ok = false;
+                    break;
+                };
+                let Some(msg) = msg_opt else {
                     continue;
                 };
                 if msg.len() >= 9 && msg[0] == 7 {
@@ -825,31 +1243,70 @@ async fn download_missing_pieces_from_peer(
                         received_blocks += 1;
                     }
                 } else {
-                    apply_peer_state_frame(&msg, &mut peer_has, &mut peer_unchoked);
+                    apply_peer_state_frame(
+                        &msg,
+                        &mut peer_has,
+                        &mut peer_unchoked,
+                        &coord,
+                        network_mode.is_stealth(),
+                    );
                     if !peer_unchoked {
-                        return Ok(fetched_from_peer);
+                        piece_ok = false;
+                        break;
                     }
                 }
             }
+            if !piece_ok {
+                break;
+            }
             offset = batch_off;
+        }
+
+        if !piece_ok {
+            coord
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .release_piece(piece_idx);
+            break;
         }
 
         // Verify SHA-1 piece hash strictly before writing to disk
         let actual_sha1: [u8; 20] = Sha1::digest(&piece_buf).into();
         if actual_sha1 != meta.v1_piece_hashes[piece_idx] {
+            coord
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .release_piece(piece_idx);
             return Err(P2pError::PieceHashMismatch {
                 piece: piece_idx as u32,
             });
         }
-        write_verified_piece_to_staging(piece_idx, &piece_buf, meta, staged_targets).await?;
-        verified_flags[piece_idx] = true;
+        if let Err(err) =
+            write_verified_piece_to_staging(piece_idx, &piece_buf, &meta, &staged_targets).await
+        {
+            coord
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .release_piece(piece_idx);
+            return Err(err);
+        }
+        coord
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .mark_verified(piece_idx);
         fetched_from_peer += 1;
     }
 
     Ok(fetched_from_peer)
 }
 
-fn apply_peer_state_frame(msg: &[u8], peer_has: &mut [bool], peer_unchoked: &mut bool) {
+fn apply_peer_state_frame(
+    msg: &[u8],
+    peer_has: &mut [bool],
+    peer_unchoked: &mut bool,
+    coord: &Arc<Mutex<SwarmCoordinator>>,
+    stealth: bool,
+) {
     match msg {
         [0] => *peer_unchoked = false, // Choke
         [1] => *peer_unchoked = true,  // Unchoke
@@ -869,8 +1326,53 @@ fn apply_peer_state_frame(msg: &[u8], peer_has: &mut [bool], peer_unchoked: &mut
                 }
             }
         }
+        // BEP-11 `ut_pex` peer exchange payload (strictly ignored in Stealth mode)
+        [20, ext_id, rest @ ..] if !stealth && *ext_id == LOCAL_UT_PEX_ID => {
+            let discovered = parse_pex_added_ipv4(rest);
+            if !discovered.is_empty() {
+                coord
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push_pex_peers(&discovered);
+            }
+        }
         _ => {}
     }
+}
+
+/// Encodes a BEP-11 `ut_pex` bencoded dictionary advertising compact IPv4 peers (`added`).
+pub fn encode_pex_added_ipv4(peers: &[SocketAddrV4]) -> Vec<u8> {
+    let mut compact = Vec::with_capacity(peers.len() * 6);
+    for p in peers.iter().take(50) {
+        compact.extend_from_slice(&p.ip().octets());
+        compact.extend_from_slice(&p.port().to_be_bytes());
+    }
+    let mut dict = BTreeMap::new();
+    dict.insert(b"added".to_vec(), BencodeValue::Bytes(compact));
+    BencodeValue::Dict(dict).encode()
+}
+
+/// Decodes compact IPv4 peers from a BEP-11 `ut_pex` bencoded dictionary (`added`).
+pub fn parse_pex_added_ipv4(payload: &[u8]) -> Vec<SocketAddr> {
+    let Ok(val) = BencodeValue::decode(payload) else {
+        return Vec::new();
+    };
+    let Some(bytes) = val
+        .as_dict()
+        .and_then(|d| d.get(b"added".as_slice()))
+        .and_then(BencodeValue::as_bytes)
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for chunk in bytes.chunks_exact(6).take(50) {
+        let ip = Ipv4Addr::new(chunk[0], chunk[1], chunk[2], chunk[3]);
+        let port = u16::from_be_bytes([chunk[4], chunk[5]]);
+        if port > 0 && !ip.is_unspecified() {
+            out.push(SocketAddr::V4(SocketAddrV4::new(ip, port)));
+        }
+    }
+    out
 }
 
 async fn connect_peer_tcp(
@@ -1023,19 +1525,56 @@ fn encode_dht_get_peers(tx: &[u8], node_id: &[u8; 20], infohash: &[u8; 20]) -> V
     BencodeValue::Dict(root).encode()
 }
 
+fn encode_dht_announce_peer(
+    tx: &[u8],
+    node_id: &[u8; 20],
+    infohash: &[u8; 20],
+    port: u16,
+    token: &[u8],
+) -> Vec<u8> {
+    let mut a = BTreeMap::new();
+    a.insert(b"id".to_vec(), BencodeValue::Bytes(node_id.to_vec()));
+    a.insert(b"implied_port".to_vec(), BencodeValue::Int(0));
+    a.insert(
+        b"info_hash".to_vec(),
+        BencodeValue::Bytes(infohash.to_vec()),
+    );
+    a.insert(b"port".to_vec(), BencodeValue::Int(i64::from(port)));
+    a.insert(b"token".to_vec(), BencodeValue::Bytes(token.to_vec()));
+    let mut root = BTreeMap::new();
+    root.insert(b"a".to_vec(), BencodeValue::Dict(a));
+    root.insert(b"q".to_vec(), BencodeValue::str("announce_peer"));
+    root.insert(b"t".to_vec(), BencodeValue::Bytes(tx.to_vec()));
+    root.insert(b"y".to_vec(), BencodeValue::str("q"));
+    BencodeValue::Dict(root).encode()
+}
+
 fn parse_dht_get_peers_response(packet: &[u8]) -> (Vec<SocketAddr>, Vec<SocketAddr>) {
+    let (peers, nodes, _) = parse_dht_get_peers_response_with_token(packet);
+    (peers, nodes)
+}
+
+fn parse_dht_get_peers_response_with_token(
+    packet: &[u8],
+) -> (Vec<SocketAddr>, Vec<SocketAddr>, Option<Vec<u8>>) {
     let mut peers = Vec::new();
     let mut nodes = Vec::new();
     let Ok(val) = BencodeValue::decode(packet) else {
-        return (peers, nodes);
+        return (peers, nodes, None);
     };
     let Some(r) = val
         .as_dict()
         .and_then(|d| d.get(b"r".as_slice()))
         .and_then(BencodeValue::as_dict)
     else {
-        return (peers, nodes);
+        return (peers, nodes, None);
     };
+
+    let token = r
+        .get(b"token".as_slice())
+        .and_then(BencodeValue::as_bytes)
+        .filter(|t| !t.is_empty() && t.len() <= 128)
+        .map(<[u8]>::to_vec);
 
     if let Some(values) = r.get(b"values".as_slice()).and_then(BencodeValue::as_list) {
         for item in values {
@@ -1061,7 +1600,7 @@ fn parse_dht_get_peers_response(packet: &[u8]) -> (Vec<SocketAddr>, Vec<SocketAd
         }
     }
 
-    (peers, nodes)
+    (peers, nodes, token)
 }
 
 fn parse_lsd_announcement_port(packet: &str, target_infohash_hex: &str) -> Option<u16> {
@@ -1232,6 +1771,99 @@ mod tests {
         assert_eq!(
             discover_peers_lsd(ih, &stealth, Duration::from_millis(50)).await,
             Vec::<SocketAddr>::new()
+        );
+        assert_eq!(
+            announce_peer_dht(ih, 6881, &stealth, Duration::from_millis(50)).await,
+            0
+        );
+    }
+
+    #[test]
+    fn dht_announce_peer_and_pex_codecs_roundtrip() {
+        let pkt = encode_dht_announce_peer(b"p0", &[7u8; 20], &[9u8; 20], 6881, b"tok123");
+        let val = BencodeValue::decode(&pkt).unwrap();
+        let root = val.as_dict().unwrap();
+        assert_eq!(
+            root.get(b"q".as_slice()).and_then(BencodeValue::as_bytes),
+            Some(b"announce_peer".as_slice())
+        );
+        let a = root
+            .get(b"a".as_slice())
+            .and_then(BencodeValue::as_dict)
+            .unwrap();
+        assert_eq!(
+            a.get(b"port".as_slice()).and_then(BencodeValue::as_int),
+            Some(6881)
+        );
+        assert_eq!(
+            a.get(b"token".as_slice()).and_then(BencodeValue::as_bytes),
+            Some(b"tok123".as_slice())
+        );
+
+        let peers = vec![
+            SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 10), 6881),
+            SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 42), 51413),
+        ];
+        let encoded = encode_pex_added_ipv4(&peers);
+        let decoded = parse_pex_added_ipv4(&encoded);
+        assert_eq!(
+            decoded,
+            vec![SocketAddr::V4(peers[0]), SocketAddr::V4(peers[1]),]
+        );
+    }
+
+    #[tokio::test]
+    async fn bep52_merkle_root_verification_accepts_valid_and_rejects_tamper() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file_path = tmp.path().join("weights.safetensors");
+        let data = vec![0x5Au8; 40_000]; // spans 3 x 16 KiB BEP-52 leaf blocks
+        std::fs::write(&file_path, &data).unwrap();
+
+        let model = DetectedModel {
+            id: String::from("test:bep52"),
+            display_name: String::from("bep52-check"),
+            hf_repo_id: None,
+            hf_revision: None,
+            architecture: None,
+            ecosystem: ModelEcosystem::LooseWeights,
+            root_path: tmp.path().to_path_buf(),
+            files: vec![ModelFile {
+                relative_path: String::from("weights.safetensors"),
+                disk_path: file_path.clone(),
+                size_bytes: data.len() as u64,
+                mtime_ns: 1,
+                official_sha256: None,
+                blake3_hex: None,
+                computed_sha256: None,
+            }],
+            total_bytes: data.len() as u64,
+            license: LicensePolicy::AutoSeedPermissive {
+                spdx_id: String::from("MIT"),
+            },
+            verification: VerificationStatus::Pending,
+            infohash: None,
+            web_seed_url: None,
+            seeding_enabled: true,
+        };
+        let synth = synthesize_hybrid_torrent(&model, None).unwrap();
+        let info_bytes = uncentral_hasher::extract_raw_info_bytes(&synth.torrent_bytes).unwrap();
+        let meta = PeerMetadata::from_verified_info_bytes(info_bytes, synth.infohash).unwrap();
+        let root = meta.files[0]
+            .pieces_root
+            .expect("BEP-52 pieces root parsed from hybrid info dict");
+        assert!(
+            verify_bep52_merkle_root(&file_path, data.len() as u64, meta.piece_length, &root)
+                .await
+                .unwrap()
+        );
+
+        let mut tampered = data;
+        tampered[20_000] ^= 0xFF;
+        std::fs::write(&file_path, &tampered).unwrap();
+        assert!(
+            !verify_bep52_merkle_root(&file_path, tampered.len() as u64, meta.piece_length, &root)
+                .await
+                .unwrap()
         );
     }
 }

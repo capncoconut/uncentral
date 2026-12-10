@@ -8,9 +8,11 @@
 //! - Declarative local-first `ensure_model` resolution with early-cutoff cache hits and `plan_only`.
 //! - Out-of-the-box integration with Pi, OMP, Hermes, Claude Code, Cursor, and `~/.agents/skills`.
 
+pub mod hf_mirror;
 pub mod install;
 pub mod mcp;
 pub mod planner;
+pub mod publish;
 
 use std::path::Path;
 
@@ -69,7 +71,7 @@ pub const CARDS_COMPACT: &str = r#"Uncentral compact card (`uncentral_achieve` M
 - Dry-run any goal graph: add "plan_only":true
 - Follow-up delta receipt (save tokens): pass "revision":<last>,"receipt":"changed"
 - Emergency stop (gated): {"goals":["panic"],"confirm_panic":true,"rotate_identity":false}
-- CLI equivalents (same JSON): uncentral-ctl status|scan|ensure|download|download-magnet|pirateface|catalog|config|achieve|cards --json"#;
+- CLI equivalents (same JSON): uncentral-ctl status|scan|ensure|download|download-magnet|mirror|publish|pirateface|catalog|leaderboard|check-update|config|achieve|cards --json"#;
 
 /// Ready-to-paste prompt shown at the end of onboarding and via `uncentral-ctl agent prompt`.
 pub const AGENT_ONBOARDING_PROMPT: &str = r#"You have access to Uncentral (`uncentral-ctl`) for decentralized P2P open-weight AI model management (native Hugging Face, Ollama, MLX, and LM Studio caches, SHA-256 verification, BEP-19 web seeds, and Nostr NIP-94 catalog).

@@ -1277,6 +1277,117 @@ pub async fn download_magnet_to_hf_cache(
     Ok(snap)
 }
 
+/// Resolves a repository on behalf of the local `HF_ENDPOINT` mirror server: checks local cache
+/// first, then tries BEP-19 HF web seeds (unless `offline_p2p_only`) and automatic P2P fallback
+/// (Pirate Face -> Nostr NIP-94 -> BitTorrent). `Send`-safe for multi-threaded async HTTP servers.
+pub async fn ensure_model_for_mirror(
+    spec: &ModelEnsureSpec,
+    paths: &AppPaths,
+    config: &AppConfig,
+    offline_p2p_only: bool,
+) -> Result<Value> {
+    let mut extra = config.extra_scan_dirs.clone();
+    extra.extend(spec.extra_dirs.clone());
+    let roots = ScanRoots::discover_default(&extra);
+    let models = scan_all_async(roots).await;
+    if let Some(hit) = find_local_match(&models, &spec.repo_id, spec.dataset) {
+        return Ok(json!({
+            "repo_id": spec.repo_id,
+            "cache_hit": true,
+            "snapshot_path": redact_home_path(&hit.root_path),
+        }));
+    }
+
+    if !offline_p2p_only
+        && let Ok(snap) = download_to_real_hf_cache_for_kind(
+            &spec.repo_id,
+            &spec.rev,
+            spec.dataset,
+            paths,
+            config,
+        )
+        .await
+    {
+        return Ok(json!({
+            "repo_id": spec.repo_id,
+            "cache_hit": false,
+            "snapshot_path": redact_home_path(&snap),
+            "source": "parallel_range_bep19_web_seed",
+        }));
+    }
+
+    let pf_listing = if spec.dataset {
+        None
+    } else {
+        lookup_pirateface_listing(&spec.repo_id, &config.network_mode)
+            .await
+            .ok()
+            .flatten()
+    };
+    let mut fallback_magnet = spec
+        .magnet
+        .clone()
+        .or_else(|| pf_listing.as_ref().and_then(|pf| pf.magnet.clone()));
+    let prebuilt = if let Some(ref pf) = pf_listing {
+        fetch_pirateface_torrent(pf, &config.network_mode)
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+
+    if fallback_magnet.is_none() {
+        for relay in &config.nostr_relays {
+            if let NetworkMode::Stealth(ref cfg) = config.network_mode
+                && !cfg.is_relay_allowed(relay)
+            {
+                continue;
+            }
+            if let Ok(listings) = fetch_catalog_from_relay(relay, 50, &config.network_mode).await
+                && let Some(hit) = listings.into_iter().find(|l| {
+                    l.hf_repo_id
+                        .as_deref()
+                        .is_some_and(|r| r.eq_ignore_ascii_case(&spec.repo_id))
+                        || l.display_name.eq_ignore_ascii_case(&spec.repo_id)
+                })
+            {
+                fallback_magnet = Some(hit.magnet_uri);
+                break;
+            }
+        }
+    }
+
+    let magnet = fallback_magnet.ok_or_else(|| {
+        anyhow::anyhow!(
+            "HF_ENDPOINT mirror could not locate a magnet listing for '{}'",
+            spec.repo_id
+        )
+    })?;
+    let explicit_peers: Vec<SocketAddr> = spec
+        .peers
+        .iter()
+        .filter_map(|p| p.parse::<SocketAddr>().ok())
+        .collect();
+    let snap = download_magnet_to_hf_cache(
+        &magnet,
+        &spec.repo_id,
+        &spec.rev,
+        spec.dataset,
+        &explicit_peers,
+        prebuilt.as_deref(),
+        paths,
+        config,
+    )
+    .await?;
+    Ok(json!({
+        "repo_id": spec.repo_id,
+        "cache_hit": false,
+        "snapshot_path": redact_home_path(&snap),
+        "source": "p2p_bittorrent_offline_mirror",
+    }))
+}
+
 fn validate_remote_rel_path(rel: &str) -> Result<PathBuf> {
     if rel.is_empty() || rel.contains('\0') || rel.contains('\\') || rel.contains(':') {
         bail!("unsafe remote file path rejected: {rel}");

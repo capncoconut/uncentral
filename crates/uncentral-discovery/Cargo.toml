@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 uncentral-core = { workspace = true }
 uncentral-hasher = { workspace = true }
+uncentral-points = { workspace = true }
 uncentral-scanner = { workspace = true }
 blake3 = { workspace = true }
 k256 = { workspace = true }
@@ -34,3 +35,4 @@ zeroize = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+uncentral-crypto = { workspace = true }
